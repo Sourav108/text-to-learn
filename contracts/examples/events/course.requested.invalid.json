@@ -20,6 +20,6 @@
         "max": 5
       }
     },
-    "preferredProvider": "openai"
+    "preferredProvider": "gemini"
   }
 }

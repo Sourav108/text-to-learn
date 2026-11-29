@@ -2,29 +2,59 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/events/course.requested.schema.json",
   "title": "course.requested",
-  "description": "API (outbox) -> worker. Key: courseId. Asks a worker to generate the outline.",
-  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "description": "API (outbox) -> worker. Key: courseId. Asks a worker to generate the outline. Carries no provider choice: provider selection and failover are worker concerns.",
+  "allOf": [
+    {
+      "$ref": "envelope.schema.json"
+    }
+  ],
   "properties": {
-    "type": { "const": "course.requested" },
-    "schemaVersion": { "const": 1 },
+    "type": {
+      "const": "course.requested"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
     "payload": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["topic", "topicNorm", "promptVersion", "constraints", "preferredProvider"],
+      "required": [
+        "topic",
+        "topicNorm",
+        "promptVersion",
+        "constraints"
+      ],
       "properties": {
-        "topic": { "type": "string", "minLength": 1, "maxLength": 200 },
-        "topicNorm": { "type": "string", "minLength": 1, "maxLength": 200 },
-        "promptVersion": { "type": "integer", "minimum": 1 },
+        "topic": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "topicNorm": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "promptVersion": {
+          "type": "integer",
+          "minimum": 1
+        },
         "constraints": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["modules", "lessonsPerModule"],
+          "required": [
+            "modules",
+            "lessonsPerModule"
+          ],
           "properties": {
-            "modules": { "$ref": "common.schema.json#/$defs/range" },
-            "lessonsPerModule": { "$ref": "common.schema.json#/$defs/range" }
+            "modules": {
+              "$ref": "common.schema.json#/$defs/range"
+            },
+            "lessonsPerModule": {
+              "$ref": "common.schema.json#/$defs/range"
+            }
           }
-        },
-        "preferredProvider": { "$ref": "common.schema.json#/$defs/provider" }
+        }
       }
     }
   }
