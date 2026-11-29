@@ -75,8 +75,21 @@ jobs:
           up -d --build --wait --wait-timeout 300
       - name: Probe health endpoints
         run: |
-          curl -fsS http://localhost:8080/actuator/health
+          curl -fsS http://localhost:8080/actuator/health/liveness
+          curl -fsS http://localhost:8080/actuator/health/readiness
           curl -fsS http://localhost:8081/healthz
+          curl -fsS http://localhost:8081/readyz
+      - name: Worker generates a course with the fake provider
+        run: |
+          curl -fsS -X POST http://localhost:8081/v1/generate \
+            -H 'Content-Type: application/json' \
+            --data @contracts/examples/http/generate-request.valid.json \
+            -o generate.json
+          jq -e '(.lessons | length) == (.outline.modules | length)' generate.json
+      - name: API container can reach the worker
+        run: >-
+          docker compose -f deploy/compose/docker-compose.yml --profile apps
+          exec -T api curl -fsS http://worker:8081/readyz
       - name: Logs on failure
         if: failure()
         run: docker compose -f deploy/compose/docker-compose.yml --profile apps logs

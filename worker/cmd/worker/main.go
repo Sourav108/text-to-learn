@@ -30,7 +30,7 @@ import (
 const shutdownTimeout = 10 * time.Second
 
 func main() {
-	healthcheck := flag.Bool("healthcheck", false, "probe the local /healthz endpoint and exit 0 if healthy (for container healthchecks)")
+	healthcheck := flag.Bool("healthcheck", false, "probe the local /readyz endpoint and exit 0 if ready (for container healthchecks, which gate dependent services)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -40,7 +40,7 @@ func main() {
 		if port == "" {
 			port = "8081"
 		}
-		if err := probe(context.Background(), "http://127.0.0.1:"+port+"/healthz"); err != nil {
+		if err := probe(context.Background(), "http://127.0.0.1:"+port+"/readyz"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

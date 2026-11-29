@@ -1,0 +1,25 @@
+# Build context is the repo root (deploy/compose and CI build from here).
+# Only what the images need is sent: api/, worker/ and contracts/ schemas.
+**/.git
+**/.DS_Store
+.github/
+.idea/
+.vscode/
+web/
+chaos/
+deploy/
+
+api/build/
+api/.gradle/
+api/*.iml
+
+worker/bin/
+**/*.test
+**/coverage.out
+
+contracts/node_modules/
+contracts/examples/
+contracts/scripts/
+
+.env
+.env.*
