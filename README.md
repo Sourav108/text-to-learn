@@ -61,8 +61,8 @@ Tests start their own Postgres with **Testcontainers**, so Docker must be runnin
 
 | Endpoint | Auth | What it does |
 |---|---|---|
-| `POST /courses` | Bearer, header `Idempotency-Key` | Body `{"topic": "..."}`. Returns `202 {jobId, courseId, deduplicated}`. Equivalent topics share one course. |
-| `GET /courses/{id}` | Bearer, enrolled users | Course structure and lesson summaries |
+| `POST /courses` | Bearer, header `Idempotency-Key` (kept 24h) | Body `{"topic": "..."}`. Returns `202 {jobId, courseId, deduplicated}`. Equivalent topics share one course; a failed course is retried by the next request. |
+| `GET /courses/{id}` | Bearer, enrolled users | Course structure, lesson summaries, and `currentJobId` (the job to follow) |
 | `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts |
 | `GET /actuator/health/{liveness,readiness}` | none | Probes; readiness includes Postgres |
 
