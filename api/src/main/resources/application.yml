@@ -6,6 +6,14 @@ spring:
       enabled: true
   main:
     banner-mode: off
+  datasource:
+    # Local defaults match deploy/compose; override with SPRING_DATASOURCE_* in other environments.
+    url: jdbc:postgresql://localhost:5432/texttolearn
+    username: texttolearn
+    password: texttolearn
+  mvc:
+    problemdetails:
+      enabled: true
 
 server:
   port: ${PORT:8080}
@@ -20,3 +28,8 @@ management:
     health:
       probes:
         enabled: true
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,db

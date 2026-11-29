@@ -2,38 +2,43 @@ package io.github.sourav108.texttolearn;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import io.github.sourav108.texttolearn.support.Api;
+import io.github.sourav108.texttolearn.support.IntegrationTest;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.test.context.SpringBootTest;
+import tools.jackson.databind.json.JsonMapper;
 
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@IntegrationTest
 class HealthEndpointTest {
 
   @Value("${local.server.port}")
   private int port;
 
-  private final HttpClient http = HttpClient.newHttpClient();
+  @Autowired private JsonMapper json;
 
-  private HttpResponse<String> get(String path) throws Exception {
-    HttpRequest request =
-        HttpRequest.newBuilder(URI.create("http://localhost:" + port + path)).GET().build();
-    return http.send(request, HttpResponse.BodyHandlers.ofString());
+  private Api api;
+
+  @BeforeEach
+  void setUp() {
+    api = new Api(port, json);
   }
 
   @Test
-  void healthReportsUp() throws Exception {
-    HttpResponse<String> response = get("/actuator/health");
-
-    assertThat(response.statusCode()).isEqualTo(200);
-    assertThat(response.body()).contains("\"status\":\"UP\"");
+  void healthAndProbesAreUpWithoutAToken() {
+    for (String path :
+        new String[] {
+          "/actuator/health", "/actuator/health/liveness", "/actuator/health/readiness"
+        }) {
+      var response = api.get(path, null);
+      assertThat(response.statusCode()).as(path).isEqualTo(200);
+      assertThat(api.body(response).get("status").asString()).as(path).isEqualTo("UP");
+    }
   }
 
   @Test
-  void otherActuatorEndpointsAreNotExposed() throws Exception {
-    assertThat(get("/actuator/env").statusCode()).isEqualTo(404);
+  void otherActuatorEndpointsAreNotExposed() {
+    assertThat(api.get("/actuator/env", null).statusCode()).isEqualTo(404);
   }
 }
