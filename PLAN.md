@@ -64,7 +64,7 @@ Groq stays the failover. When Gemini's daily quota runs out, its breaker opens a
 - Typical course (16 calls): **at least ~65 s**, so roughly 1–1.5 min including outline latency. Largest course (31 calls): **at least ~2 min**.
 - The limiter is global per provider, so concurrent generations share the budget: two typical courses at once take ~2–2.5 min each. Parallel lesson generation helps only up to the RPM ceiling; on the real provider it cannot beat ~4 s per lesson.
 - With Flash (~5 RPM), the same course would take at least ~3.2 min.
-- **Milestone 1 caveat:** the synchronous path has no rate limiter or retries (both arrive in Milestone 3). With `LESSON_CONCURRENCY=4`, a 16-call course bursts past 15 RPM, and a 429 fails the course. Run real-provider M1 demos with `LESSON_CONCURRENCY=1`: sequential calls at a typical 3–6 s latency stay near or under the limit. Benchmarks are unaffected because they use the fake provider.
+- **Until Milestone 3:** there is no rate limiter and no retries, so a 429 fails the lesson (or the outline). With a real provider the worker consumes one record at a time (`CONSUMER_CONCURRENCY=1`, enforced at startup): sequential calls at a typical 3–6 s latency stay near or under 15 RPM, so a typical course takes about 1–1.5 min. Benchmarks are unaffected because they use the fake provider (12 partitions at once).
 
 **Tokens per call (assumption until `llm_calls` has real data).** Input is about 1.5–2k tokens: the prompt plus the derived lesson schema (3.7–5.7 KB). Output is about 1.5–2.5k tokens for a full lesson (several KB of JSON: blocks plus 3–5 MCQs). The `gpt-oss` models also spend reasoning tokens, which count toward TPM. Planning figures: **~4,000 tokens per lesson call, ~2,000 per outline**, so a typical 16-call course is **~62,000 tokens** (a 31-call course ~122,000). Replace these with medians from `llm_calls` once real calls are logged (M4).
 
@@ -112,9 +112,9 @@ Providers accept only part of JSON Schema in structured-output mode. For example
   - A replay with the same key and the exact same body returns the stored response. The same key with a different body returns `422`. After 24 hours the key can be reused.
   - If a course with the same topic hash exists (ready or still generating), the user is enrolled in it and no new generation starts (`deduplicated: true`, `jobId` = that course's latest job).
   - A FAILED course is retried instead (see [State Machines](#state-machines)).
-  - The response is `202` in every case, **including Milestone 1's synchronous mode**, where generation has already finished (or failed) by the time the response is sent. This keeps the contract stable for the async version in M2. Clients read the outcome from the job, never from the POST status.
+  - The response is `202` in every case (Milestone 1's synchronous mode also returned `202`, which kept the contract stable when M2 made generation async). Clients read the outcome from the job, never from the POST status.
 - `GET /jobs/{id}` returns job status as JSON. It is visible to the user who requested the job **and to every user enrolled in its course**, because deduplicated users are handed someone else's job ID. This is the polling fallback and is used by tests.
-- `GET /jobs/{id}/events` streams progress over SSE: a snapshot on connect, then deltas.
+- `GET /jobs/{id}/events` streams progress over SSE: a snapshot on connect, then deltas. Same visibility as `GET /jobs/{id}`. See [SSE](#sse).
 - `POST /jobs/{id}/cancel` cancels a non-terminal job.
 - `GET /courses` lists the caller's enrolled courses.
 - `GET /courses/{id}` (enrolled users only; others get `404`) returns the course **structure**: modules, lesson summaries (id, position, title, status) and `currentJobId`, the job this user should follow. It does **not** include lesson content: a full course could be about 600 KB.
@@ -127,8 +127,9 @@ Providers accept only part of JSON Schema in structured-output mode. For example
 ## State Machines
 
 ```
-Job:    QUEUED ─▶ OUTLINING ─▶ GENERATING ─▶ COMPLETED
-           │           │            ├───────▶ PARTIAL   (≥1 lesson FAILED, rest SUCCEEDED)
+Job:    QUEUED ─▶ OUTLINING ─▶ GENERATING ─▶ COMPLETED (every lesson SUCCEEDED)
+           │           │            ├───────▶ PARTIAL   (≥1 lesson FAILED, ≥1 SUCCEEDED)
+           │           │            └───────▶ FAILED    (every lesson FAILED)
            │           └──────────▶ FAILED   (outline failed after retries)
            └──────────────────────▶ CANCELLED (user cancel, any non-terminal state)
 
@@ -139,9 +140,9 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 ```
 
 - **The API is the only writer of state.** Workers read Kafka, call the LLM and publish results.
-- Every transition is a **conditional UPDATE** (`... WHERE id = ? AND status = 'QUEUED'`). If 0 rows change, the event was a duplicate and is ignored. Job counters (`done_lessons`, `failed_lessons`) are incremented in the same transaction, only when a row changed.
-- **Synchronous mode (M1):** the outline and lessons come from a single call, so jobs go QUEUED → GENERATING → COMPLETED/FAILED and `OUTLINING` is never visible. M2 introduces it with the separate outline step.
-- **Course status:** GENERATING → READY | PARTIAL | FAILED. **A FAILED course is not a dead end.** The unique dedupe key would otherwise send every later request for that topic to the failed course forever. The next `POST /courses` for the topic, under the course row lock (`SELECT ... FOR UPDATE`), resets it to GENERATING, creates a new COURSE job and **repoints every existing enrollment's `via_job_id` at the new job**, so no enrollee keeps following the superseded job (`currentJobId` in `GET /courses/{id}` moves with it). Deduplicated flags are not changed. Idempotency replays still return the response originally stored for that key.
+- Every transition is a **conditional UPDATE** (`... WHERE id = ? AND status = 'QUEUED'`). If 0 rows change, the event was a duplicate and is ignored. Job counters (`done_lessons` = SUCCEEDED, `failed_lessons` = FAILED) are incremented in the same transaction, only when a row changed.
+- **Lesson results:** `lesson.completed` moves the lesson QUEUED → SUCCEEDED/FAILED only if it belongs to the event's course and is still at the event's `revision`. The job counter update (`... AND status = 'GENERATING' RETURNING` the counters) serialises concurrent results on the job row, so exactly one transaction sees `done + failed = total` and finishes the job (conditional on GENERATING) and the course (READY, PARTIAL or FAILED). A `contentSchemaVersion` the API does not support is dead-lettered, like an unknown envelope version.
+- **Course status:** GENERATING → READY | PARTIAL | FAILED. A PARTIAL course is kept and deduplicated against like a READY one; its failed lessons wait for regeneration. A course whose lessons **all** failed is FAILED, not PARTIAL, so the retry rule below applies. **A FAILED course is not a dead end.** The unique dedupe key would otherwise send every later request for that topic to the failed course forever. The next `POST /courses` for the topic, under the course row lock (`SELECT ... FOR UPDATE`), resets it to GENERATING, creates a new COURSE job and **repoints every existing enrollment's `via_job_id` at the new job**, so no enrollee keeps following the superseded job (`currentJobId` in `GET /courses/{id}` moves with it). Deduplicated flags are not changed. Idempotency replays still return the response originally stored for that key.
 - **Outline step:** `course.requested` → worker generates the outline → `course.outlined` → the API inserts modules and lessons and fans out `lesson.requested` through the outbox, all in one transaction.
 - **Sweeper** (API, every 60s): lessons in `QUEUED` longer than 10 minutes are re-enqueued up to `max_attempts`, and after that marked `FAILED`. Jobs non-terminal for more than 30 minutes are finalised.
 - **Cancel:** sets `CANCELLED` and the Redis key `job:{id}:cancelled`. Workers skip tasks for cancelled jobs. A job with other users enrolled waiting on it is not cancelled: only that user's enrollment is removed.
@@ -189,7 +190,13 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 
 ### SSE
 - **Auth:** the client uses `@microsoft/fetch-event-source`, which can send `Authorization: Bearer`, unlike native `EventSource`.
-- **Snapshot on connect:** the first event is a `snapshot` built from Postgres (job status, counts, per-lesson status), followed by deltas (`lesson.completed`, `lesson.failed`, `job.status`). Reconnects never depend on replay. Event ids are still sent. If the job is already terminal, the server sends the snapshot and `job.finished`, then closes.
+- **Snapshot on connect:** the first event is a `snapshot` built from Postgres (job status, counts, per-lesson status), followed by deltas (`lesson.completed`, `lesson.failed`, `job.status`). Reconnects never depend on replay. If the job is already terminal, the server sends the snapshot and `job.finished`, then closes.
+  - The stream **subscribes before it reads the snapshot**, so no change can fall between the two. Events are published only **after the transaction commits**, so a snapshot read after an event already contains it.
+  - The stream remembers the status and lesson statuses it has sent and **forwards only events that move them forward**: a delta the snapshot already contained is dropped, so the client never sees a duplicate or goes backwards. A lesson event the stream cannot place makes it send a fresh `snapshot`.
+  - `job.status` carries a **full snapshot**, not just the status: the OUTLINING → GENERATING change is when the lessons first exist, and a client connected earlier has no other way to learn them.
+  - Lesson deltas carry the job's counters (`totalLessons`, `doneLessons`, `failedLessons`).
+  - Event ids are sent but are per-connection counters: `Last-Event-ID` is ignored because the snapshot replaces replay.
+  - Each stream runs on its own virtual thread, which also sends the keep-alive. On shutdown, open streams are closed **before** the web server's graceful shutdown, so 30-minute streams never hold it up; clients reconnect and get a snapshot.
 - **15-second keep-alive:** a `: ping` comment every 15s keeps the stream alive through Cloudflare's idle timeout. The server also sends `retry: 3000`, `X-Accel-Buffering: no` and `Cache-Control: no-cache`, sets an explicit `SseEmitter` timeout of 30 minutes, and turns on virtual threads.
 - **Fan-out:** in Milestone 2 the API runs as one replica and fans events out to its connected clients in process. **From Milestone 4** (when the API gets a Redis client), multiple replicas work like this: the replica that consumes a Kafka result writes to Postgres, then runs `PUBLISH job:{id}` on Redis. Every replica subscribes and forwards to its own connected clients.
 
@@ -201,7 +208,7 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 - **Worker:**
   - `/healthz`: liveness, process only.
   - `/readyz`: readiness. Returns 200 only once the Kafka client is connected and has joined its consumer group, and the contracts are loaded and compiled.
-  - From Milestone 2 workers serve no traffic, so `/readyz` is what rolling updates wait on, and it shows stuck workers in dashboards. In Milestone 1 the worker does serve traffic (the API's synchronous `POST /v1/generate`), so `/readyz` also gates the API: compose starts the API only once the worker is healthy, and the container healthcheck probes `/readyz`.
+  - From Milestone 2 workers serve no traffic (only the two probes; M1's `POST /v1/generate` was removed with the sync path), so `/readyz` is what rolling updates wait on, and it shows stuck workers in dashboards. The API no longer depends on the worker in compose.
 - k8s also uses a `startupProbe` on the API (60s budget, per the resource budget) so slow JVM starts on 2 OCPU are not killed by liveness.
 
 ### Abuse and quota guards
@@ -301,7 +308,7 @@ model_prices (provider text, model text, input_per_mtok numeric, output_per_mtok
    - **If the course exists and is FAILED:** lock it, reset it to GENERATING, create a new job, enrol the requester (`deduplicated=false`) and repoint every enrollment at the new job.
    - **Otherwise:** create the enrollment (`deduplicated=true`, `via_job_id` = the course's latest COURSE job) and return that job's id. The user's SSE stream follows the existing generation, or gets a terminal snapshot right away.
 3. Claim the idempotency key in the same transaction.
-4. Generation runs after commit: synchronously in M1, via the outbox in M2.
+4. Generation runs after commit, via the outbox (M1 ran it synchronously in the request).
 
 **Redis keys:**
 - `rl:user:{id}`: per-user token bucket.
@@ -418,9 +425,9 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
    - **Topic provisioning:** `deploy/kafka/topics.txt`, `create-topics.sh` (rejects `_`), and the compose `kafka-init` service.
    - **Event versioning check** in every consumer: unknown `schemaVersion` → DLQ, no retry, error log.
    - Worker `/readyz` adds the consumer-group-joined condition.
-   - **Part A (in review, 2026-11-29, branch `m2-async-a`):** topic provisioning; V3 `outbox` table and relay (QUEUED → OUTLINING on publish); worker consumer group for `course.requested` → `course.outlined`, with commit-after-publish, DLQ for invalid and unknown-version events, and `/readyz` gated on the group join; API consumer for `course.outlined` (modules, QUEUED lessons, `lesson.requested` fan-out in one transaction) with the same DLQ rules. The API's pipeline mode stays **`sync` by default** so `main` still generates whole courses; `async` is complete up to fan-out and tested end to end in CI.
-   - **Part B (next):** worker `lesson.requested` → `lesson.completed`; API applies results and finalises jobs (COMPLETED/PARTIAL); SSE with in-process fan-out; `async` becomes the only mode (sync path and the API's worker HTTP client removed; compose turns `DEV_GENERATE_ENDPOINT` off); async e2e covers whole courses.
-3. **Reliability:** `POST /jobs/{id}/cancel` (cancel flag, enrollment-only cancel for shared jobs), validation and repair pipeline, retries with jitter, global per-provider limiter, a circuit breaker per provider, **Groq adapter (strict-mode capability profile) and Gemini → Groq failover**, DLQ + replay (all four `.dlq` topics), sweeper, graceful shutdown, manual `provider-smoke.yml` workflow. Kill-worker chaos test running in CI.
+   - **Part A (done, 2026-11-29, PR #6):** topic provisioning; V3 `outbox` table and relay (QUEUED → OUTLINING on publish); worker consumer group for `course.requested` → `course.outlined`, with commit-after-publish, DLQ for invalid and unknown-version events, and `/readyz` gated on the group join; API consumer for `course.outlined` (modules, QUEUED lessons, `lesson.requested` fan-out in one transaction) with the same DLQ rules. The API's pipeline mode stays **`sync` by default** so `main` still generates whole courses; `async` is complete up to fan-out and tested end to end in CI.
+   - **Part B (done, 2026-11-29, branch `m2-async-b`):** worker `lesson.requested` → `lesson.completed`; the API applies results with conditional updates and finishes jobs (COMPLETED, PARTIAL or FAILED) and courses; `GET /jobs/{id}/events` (SSE) with in-process fan-out; async is the only mode: the sync path, the API's worker HTTP client, `ttl.pipeline.mode`, the worker's `POST /v1/generate` with `DEV_GENERATE_ENDPOINT` and `LESSON_CONCURRENCY`, and `contracts/http` are removed. The e2e follows a whole course over SSE. Still no retries, DLQ replay, sweeper or Groq (M3).
+3. **Reliability:** `POST /jobs/{id}/cancel` (cancel flag, enrollment-only cancel for shared jobs), `POST /lessons/{id}/regenerate` (the only way out of PARTIAL), the worker's `lesson:{id}:lock` (the worker's first Redis client), validation and repair pipeline, retries with jitter, global per-provider limiter, a circuit breaker per provider, **Groq adapter (strict-mode capability profile) and Gemini → Groq failover**, DLQ + replay (all four `.dlq` topics), sweeper, graceful shutdown, manual `provider-smoke.yml` workflow. Kill-worker chaos test running in CI.
 4. **Cost controls:** dedupe hit metrics, per-user bucket + daily quota (Bucket4j on Redis), `llm_calls` accounting, equivalent-cost report.
 5. **Deploy (before the UI):** Terraform + k3s + Cloudflare Tunnel + CI/CD (`deploy.yml`) + Prometheus/Grafana/OTel, the topic-provisioning `Job`, and liveness, readiness and startup probes as defined in [Health probes](#health-probes). This exposes arm64 and memory problems early, and observability exists before the numbers are needed.
 6. **Product surface + numbers:** minimal React UI, YouTube (one search per module, cached in Postgres), PDF export, k6 run against the fake provider, README with architecture diagram and measured results.
@@ -504,6 +511,22 @@ Cut from the top:
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-11-29: Milestone 2 part B**
+
+| Change | Why |
+|---|---|
+| A course whose lessons **all** failed finishes **FAILED** (job and course), not PARTIAL; the job's `error` says "all N lessons failed" (PARTIAL: "k of N lessons failed") | The plan defined PARTIAL as "≥1 FAILED, rest SUCCEEDED" and FAILED only for the outline, leaving all-failed undefined. As PARTIAL it would be a course with no content that dedupe serves to everyone forever, because only FAILED courses are retried. |
+| `done_lessons` counts SUCCEEDED only; `failed_lessons` counts FAILED; progress is their sum | The plan named the counters without saying whether "done" includes failures. |
+| `lesson.completed` is applied only if the lesson belongs to the event's course **and** is still at the event's `revision`; an unsupported `contentSchemaVersion` is dead-lettered as `INVALID_EVENT` | The conditional update in the plan only checked status. Matching course and revision makes events for another course, or results for an old revision (regeneration, M3), harmless. Nothing said what the API does with a content version it cannot store. |
+| SSE: subscribe **before** reading the snapshot, publish only **after commit**, and per stream forward only events that move the client's state forward; `job.status` carries a full snapshot; event ids are per-connection | "Snapshot then deltas" alone has two races: a change between snapshot and subscription is lost, and a delta already in the snapshot arrives as a duplicate. A client connected during OUTLINING also had no way to learn the lessons, because the plan's `job.status` delta carried only the status. |
+| Open SSE streams are closed before the web server's graceful shutdown | `server.shutdown: graceful` waits for active requests, and a stream can last 30 minutes. |
+| The worker publishes a FAILED `lesson.completed` for a failed lesson but does **not** dead-letter it; generation failures reach the DLQ with M3's retries | The plan says terminal failures go to the DLQ *and* `lesson.completed` FAILED, but "terminal" means "after retries", and M2 has none. Part A did the same for outlines. DLQs in M2 hold only events that cannot be processed (invalid or unknown version). |
+| The worker's `POST /v1/generate`, `DEV_GENERATE_ENDPOINT`, `LESSON_CONCURRENCY` and `contracts/http` are **removed**, not just switched off in compose | With the flag gone, keeping the endpoint would expose an unauthenticated whole-course generator that spends LLM quota. Provider smoke testing is the manual `provider-smoke.yml` / `go test -tags smoke` path. |
+| The fake provider keys a lesson's deterministic output on `lessonId` + `revision` (it used topic and module/lesson index) | `lesson.requested` carries neither the topic nor positions. The new key also makes a redelivered task give the same result. |
+| Compose: the API no longer depends on the worker | A sync-mode leftover: the API never calls the worker. |
+| `POST /lessons/{id}/regenerate` and the worker's `lesson:{id}:lock` added to Milestone 3 | Neither was in any milestone. Without regenerate, a PARTIAL course's failed lessons can never be fixed; without the lock, a redelivered lesson task calls the LLM again. |
+| Known gap until M3's sweeper: a lesson whose result is lost (e.g. a dead-lettered `lesson.completed`) leaves its job GENERATING, and its SSE clients reconnect every 30 minutes | Accepted for M2. The sweeper's stuck-job rule finalises such jobs. |
 
 **2026-11-29: Milestone 2 part A**
 

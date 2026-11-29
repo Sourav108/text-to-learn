@@ -2,20 +2,20 @@
 
 A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgres and Redis. The design, decisions and milestones are in [`PLAN.md`](PLAN.md).
 
-**Status: Milestone 2 (part A).**
-- The API stores courses in Postgres, validates Auth0 JWTs, and serves `POST /courses`, `GET /courses/{id}`, `GET /lessons/{id}` and `GET /jobs/{id}`.
+**Status: Milestone 2 (done).** Generation is asynchronous end to end; there is no synchronous path.
+- The API stores courses in Postgres, validates Auth0 JWTs, and serves `POST /courses`, `GET /courses/{id}`, `GET /lessons/{id}`, `GET /jobs/{id}` and `GET /jobs/{id}/events` (SSE).
 - Kafka topics are declared once in [`deploy/kafka/topics.txt`](deploy/kafka/topics.txt) and created by `create-topics.sh` (the compose `kafka-init` service). Applications never create topics.
-- **Async pipeline, up to lesson fan-out** (`TTL_PIPELINE_MODE=async`): `POST /courses` writes `course.requested` to a transactional outbox, a relay publishes it, the Go worker (a Kafka consumer group) generates the outline and publishes `course.outlined`, and the API stores modules and QUEUED lessons and fans out one `lesson.requested` per lesson. Lesson generation, SSE and the switch to async by default come in part B.
-- **Sync pipeline (default until part B):** the API calls the worker's dev-only `POST /v1/generate` and waits for the whole course.
-- The worker uses the **fake** provider by default and Gemini when configured, and validates every LLM output and every event against `contracts/`.
+- **Pipeline:** `POST /courses` returns `202` at once and writes `course.requested` to a transactional outbox; a relay publishes it. The Go worker (a Kafka consumer group) generates the outline and publishes `course.outlined`. The API stores modules and QUEUED lessons and fans out one `lesson.requested` per lesson. Workers generate lessons in parallel and publish `lesson.completed`. The API stores each result, counts it, and finishes the job as COMPLETED, PARTIAL (some lessons failed) or FAILED (all failed). Every transition is a conditional update, so duplicate events change nothing.
+- **Progress over SSE:** a snapshot on connect, then one event per finished lesson and per status change, with a `: ping` keep-alive every 15 s. A reconnect never needs replay.
+- The worker uses the **fake** provider by default and Gemini when configured, and validates every LLM output and every event against `contracts/`. Retries, repair, DLQ replay and Groq failover come in Milestone 3.
 
 ## Repository layout
 
 | Path | What it is |
 |---|---|
-| `api/` | Spring Boot 4.2 service (Java 21, Gradle): Flyway schema, Auth0 resource server, course and job endpoints. |
-| `worker/` | Go 1.27 service: Kafka consumer group (franz-go) with fake and Gemini providers, `/healthz`, `/readyz`, dev-only `POST /v1/generate`. |
-| `contracts/` | JSON Schemas for LLM output, Kafka events and the worker HTTP API, with fixtures. See [`contracts/README.md`](contracts/README.md). |
+| `api/` | Spring Boot 4.2 service (Java 21, Gradle): Flyway schema, Auth0 resource server, outbox relay, Kafka consumers, course/job/lesson endpoints, SSE. |
+| `worker/` | Go 1.27 service: Kafka consumer group (franz-go) with fake and Gemini providers; serves only `/healthz` and `/readyz`. |
+| `contracts/` | JSON Schemas for LLM output and Kafka events, with fixtures. See [`contracts/README.md`](contracts/README.md). |
 | `deploy/compose/` | Local stack: Postgres 16, Kafka 4.3 (KRaft, single broker) with the one-shot `kafka-init`, Redis 7. |
 | `deploy/kafka/` | `topics.txt` (the single topic declaration), `create-topics.sh` and its test. |
 | `web/` | Placeholder for the React frontend (Milestone 6). |
@@ -49,38 +49,52 @@ docker compose -f deploy/compose/docker-compose.yml up -d --wait
 
 ### 2. Run the API
 
-The API needs Postgres from step 1 (Flyway migrates it on startup) and two Auth0 settings. In sync mode (the default) it also needs the worker from step 3 at `WORKER_URL` (default `http://localhost:8081`, with `DEV_GENERATE_ENDPOINT=true`). In async mode (`TTL_PIPELINE_MODE=async`) it needs Kafka at `KAFKA_BOOTSTRAP_SERVERS` (default `localhost:9092`) instead:
+The API needs Postgres and Kafka from step 1 (Flyway migrates Postgres on startup; Kafka at `KAFKA_BOOTSTRAP_SERVERS`, default `localhost:9092`) and two Auth0 settings. Courses only get generated while a worker (step 3) is running; the API never calls it directly:
 
 ```sh
 cd api
 export AUTH0_ISSUER_URI=https://<tenant>.auth0.com/   # trailing slash
 export AUTH0_AUDIENCE=<your Auth0 API identifier>
 ./gradlew bootRun                    # http://localhost:8080/actuator/health
-# No worker running? TTL_GENERATOR_MODE=stub ./gradlew bootRun  (offline placeholder courses)
 ./gradlew check                      # formatting lint (Spotless) + tests (needs Docker)
 ./gradlew spotlessApply              # fix formatting
 ```
 
-Tests start their own Postgres (and, for the async tests, Kafka with the topics from `topics.txt`) with **Testcontainers**, so Docker must be running. They sign JWTs with a locally generated key (the `test` profile), so no Auth0 account is needed. Sync integration tests use the stub generator; async tests play the worker's part by reading `course.requested` and producing `course.outlined`. The worker client is tested against an in-process server serving the `contracts/examples/http` fixtures.
+Tests start their own Postgres and Kafka (with the topics from `topics.txt`) with **Testcontainers**, so Docker must be running. They sign JWTs with a locally generated key (the `test` profile), so no Auth0 account is needed. No Go worker runs in the API tests: a test-only `FakeWorker` answers the topics a test asks it to serve, and can fail outlines or lessons, hold lesson results back, or send them twice. Other tests play the worker by producing its events by hand. Every event the fake sends is checked against `contracts/events`.
 
 | Endpoint | Auth | What it does |
 |---|---|---|
 | `POST /courses` | Bearer, header `Idempotency-Key` (kept 24h) | Body `{"topic": "..."}`. Returns `202 {jobId, courseId, deduplicated}`. Equivalent topics share one course; a failed course is retried by the next request. |
 | `GET /courses/{id}` | Bearer, enrolled users | Course structure, lesson summaries, and `currentJobId` (the job to follow) |
 | `GET /lessons/{id}` | Bearer, enrolled users | One lesson with its content (`contracts/llm/lesson-content`) |
-| `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts; `error` says why a failed job failed (the worker's error class and message) |
+| `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts (`doneLessons` succeeded, `failedLessons` failed); `error` says why a job failed or is PARTIAL |
+| `GET /jobs/{id}/events` | Bearer, requester or enrolled users | SSE progress stream, see below |
 | `GET /actuator/health/{liveness,readiness}` | none | Probes; readiness includes Postgres |
 
 Errors are RFC 9457 problem details (`application/problem+json`).
 
+**`GET /jobs/{id}/events`** sends JSON `data` in these events:
+
+| Event | Data | When |
+|---|---|---|
+| `snapshot` | `{job, lessons: [{id, moduleId, modulePosition, position, title, status}]}` | First, with `retry: 3000`; again if the stream has to re-sync |
+| `job.status` | same as `snapshot` | The job's status changed (QUEUED → OUTLINING → GENERATING → terminal). Lessons appear with GENERATING. |
+| `lesson.completed` / `lesson.failed` | `{lessonId, status, totalLessons, doneLessons, failedLessons}` | A lesson finished |
+| `job.finished` | `{status}` | The job is COMPLETED, PARTIAL, FAILED or CANCELLED; the server then closes the stream |
+
+Idle streams get a `: ping` comment every 15 s (`ttl.sse.keep-alive`), and close after 30 minutes. Responses carry `Cache-Control: no-cache` and `X-Accel-Buffering: no`. Treat `snapshot` and `job.status` as replacing your state and the lesson events as patches. The server never sends a delta that the snapshot already contained, so a reconnect only needs the new snapshot. Browsers need a fetch-based client (for example `@microsoft/fetch-event-source`) to send the bearer token. Try it with curl:
+
+```sh
+curl -N -H "Authorization: Bearer $TOKEN" localhost:8080/jobs/<jobId>/events
+```
+
 ### 3. Run the worker
 
-The worker joins consumer group `ttl-worker` on Kafka from step 1 and consumes `course.requested`. `/readyz` returns 200 once it has joined the group (and 503 before). Its tests run against an in-process Kafka (franz-go's `kfake`), so they need no Docker.
+The worker joins consumer group `ttl-worker` on Kafka from step 1 and consumes `course.requested` and `lesson.requested`. It publishes `course.outlined` and `lesson.completed`; a failed generation is published as a FAILED result, not retried (retries arrive in Milestone 3). `/readyz` returns 200 once it has joined the group (and 503 before). Its tests run against an in-process Kafka (franz-go's `kfake`), so they need no Docker.
 
 ```sh
 cd worker
 go run ./cmd/worker                  # fake provider; reads ../contracts (CONTRACTS_DIR overrides)
-DEV_GENERATE_ENDPOINT=true go run ./cmd/worker   # also serve POST /v1/generate (sync API mode)
 go test -race ./...
 golangci-lint run ./...              # needs golangci-lint v2
 ```
@@ -95,18 +109,9 @@ golangci-lint run ./...              # needs golangci-lint v2
 | `KAFKA_BROKERS` | `localhost:9092` | Seed brokers, comma-separated |
 | `KAFKA_GROUP` | `ttl-worker` | Consumer group |
 | `CONSUMER_CONCURRENCY` | `12` (fake), `1` (real providers) | Partitions processed at once; records within a partition are always in order. **Must be 1 with a real provider** until the rate limiter (Milestone 3): one record at a time keeps a course under the free-tier RPM. |
-| `GENERATE_TIMEOUT` | `120s` | Budget for one task (an outline) or one whole `/v1/generate` course; the API waits `WORKER_READ_TIMEOUT` (150s) |
-| `DEV_GENERATE_ENDPOINT` | `false` | Serve `POST /v1/generate`, a whole-course provider smoke test. Development only; the API's sync mode uses it until part B. |
-| `LESSON_CONCURRENCY` | `4` | Lessons generated in parallel by `/v1/generate` (1–12) |
+| `GENERATE_TIMEOUT` | `120s` | Budget for one task (one outline or one lesson) |
 | `WORKER_VERSION` | `dev` | Reported in DLQ headers |
 | `FAKE_SEED`, `FAKE_LATENCY`, `FAKE_LATENCY_JITTER`, `FAKE_FAILURE_RATE`, `FAKE_INVALID_JSON_RATE` | `1`, `200ms`, `0`, `0`, `0` | Fake provider behaviour; outcomes are reproducible for a given seed |
-
-Try the dev endpoint directly (with `DEV_GENERATE_ENDPOINT=true`):
-
-```sh
-curl -X POST localhost:8081/v1/generate -H 'Content-Type: application/json' \
-  --data @../contracts/examples/http/generate-request.valid.json
-```
 
 ### 4. Validate the contracts
 
@@ -118,7 +123,7 @@ npm run validate
 
 ### Run everything in containers
 
-The `apps` profile builds and starts the API and the worker alongside the infrastructure, after `kafka-init` has created the topics. Both images build from the repo root (`docker build -f worker/Dockerfile .`), so they carry the schemas from `contracts/`. The API runs in sync mode and calls the worker at `http://worker:8081` (compose sets `DEV_GENERATE_ENDPOINT=true` for that); `TTL_PIPELINE_MODE=async` switches it to the Kafka path. The worker uses the fake provider unless `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` are set (for example in a git-ignored `deploy/compose/.env`). Until the rate limiter lands (Milestone 3), use `LESSON_CONCURRENCY=1` with Gemini in sync mode: a typical course is about 16 calls, and bursting them exceeds Flash-Lite's per-minute limit. The Kafka consumer is held to one record at a time with a real provider. Without `AUTH0_*` set in your shell, the API starts with placeholder values: probes work, and authenticated calls return 401.
+The `apps` profile builds and starts the API and the worker alongside the infrastructure, after `kafka-init` has created the topics. Both images build from the repo root (`docker build -f worker/Dockerfile .`), so they carry the schemas from `contracts/`. The API and the worker talk only through Kafka. The worker uses the fake provider unless `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` are set (for example in a git-ignored `deploy/compose/.env`). Until the rate limiter lands (Milestone 3), the worker's consumer is held to one record at a time with a real provider, which keeps a course (about 16 calls) under Flash-Lite's per-minute limit. `FAKE_LATENCY` (default 200ms) sets how long each fake call takes. Without `AUTH0_*` set in your shell, the API starts with placeholder values: probes work, and authenticated calls return 401.
 
 ```sh
 docker compose -f deploy/compose/docker-compose.yml --profile apps up -d --build --wait
@@ -128,14 +133,13 @@ curl localhost:8081/readyz
 
 ### End-to-end test (also runs in CI)
 
-Drives `POST /courses` through the API to the real worker (fake provider), then checks Postgres and every `GET /lessons/{id}`. A throwaway key signs the tokens, and a static JWKS container stands in for Auth0, so the API's production JWT validation runs unchanged. Needs `openssl`, `perl`, `jq` and Node (`npm ci` in `contracts/`).
+Posts a topic, follows `GET /jobs/{id}/events` until the job finishes, and checks that the events arrive in order with every lesson accounted for. It then reads every `GET /lessons/{id}` (validated against `contracts/llm/lesson-content`), checks Postgres and the outbox, reconnects to the finished job, and checks access control. All of this runs through the real worker (fake provider). A throwaway key signs the tokens, and a static JWKS container stands in for Auth0, so the API's production JWT validation runs unchanged. Needs `openssl`, `perl`, `jq` and Node (`npm ci` in `contracts/`). CI sets `FAKE_LATENCY=500ms`, so the stream sees lessons finish one by one.
 
 ```sh
 deploy/compose/e2e/jwt.sh keys
-docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml \
+FAKE_LATENCY=500ms docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml \
   --profile apps up -d --build --wait
 deploy/compose/e2e/run.sh
-deploy/compose/e2e/run-async-outline.sh             # async path up to fan-out (recreates the API in async mode, then restores it)
 TOKEN=$(deploy/compose/e2e/jwt.sh token "e2e|me")   # for your own curl calls
 
 # create-topics.sh against the live broker: declared topics, no-op rerun, '_' rejected, partitions only grow
@@ -170,4 +174,4 @@ docker run --rm -v "$PWD":/src -w /src/worker golangci/golangci-lint:v2.15.0 gol
 - **api:** `./gradlew check` on JDK 21.
 - **worker:** golangci-lint and `go test -race`.
 - **contracts:** fixture validation.
-- **compose:** brings up the full stack (with the e2e issuer) and fails unless every container reports healthy and `kafka-init` succeeded. It then checks `create-topics.sh` against the broker, has the worker's dev endpoint generate a course with the fake provider, and runs both end-to-end tests above.
+- **compose:** brings up the full stack (with the e2e issuer) and fails unless every container reports healthy and `kafka-init` succeeded. It then checks `create-topics.sh` against the broker and runs the end-to-end test above.
