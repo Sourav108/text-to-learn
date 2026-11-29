@@ -15,7 +15,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const schemaDirs = ["llm", "events"];
+const schemaDirs = ["llm", "events", "http"];
 
 function walk(dir) {
   return readdirSync(dir).flatMap((name) => {

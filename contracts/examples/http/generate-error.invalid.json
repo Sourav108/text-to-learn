@@ -1,0 +1,9 @@
+{
+  "error": {
+    "class": "OOPS",
+    "message": "x"
+  },
+  "usage": {
+    "calls": []
+  }
+}
