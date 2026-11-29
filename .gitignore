@@ -24,3 +24,4 @@ node_modules/
 .env.*
 !.env.example
 deploy/compose/docker-compose.override.yml
+deploy/compose/e2e/.keys/
