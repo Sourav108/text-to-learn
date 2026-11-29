@@ -149,12 +149,15 @@ services:
     mem_limit: 256m
     environment:
       GOMEMLIMIT: 200MiB
-      # fake by default (no API key needed). For real calls set LLM_PROVIDER=gemini,
-      # GEMINI_API_KEY and GEMINI_MODEL in deploy/compose/.env (git-ignored).
+      # fake by default (no API key needed). For real calls set LLM_PROVIDER=gemini and
+      # GEMINI_API_KEY in deploy/compose/.env (git-ignored). GEMINI_MODEL is optional:
+      # empty means gemini-flash-lite-latest (the free tier's highest limits).
+      # With a real provider, LESSON_CONCURRENCY=1 keeps a course under ~15 RPM (see PLAN.md).
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-}
       FAKE_LATENCY: ${FAKE_LATENCY:-200ms}
+      LESSON_CONCURRENCY: ${LESSON_CONCURRENCY:-4}
     depends_on:
       kafka:
         condition: service_healthy

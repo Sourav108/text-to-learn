@@ -151,6 +151,9 @@ type response struct {
 		PromptTokenCount     int `json:"promptTokenCount"`
 		CandidatesTokenCount int `json:"candidatesTokenCount"`
 	} `json:"usageMetadata"`
+	// ModelVersion is the concrete model that answered, e.g. when Model is a
+	// "-latest" alias.
+	ModelVersion string `json:"modelVersion"`
 }
 
 type apiError struct {
@@ -213,6 +216,9 @@ func (p *Provider) generate(ctx context.Context, purpose llm.Purpose, text strin
 	var r response
 	if err := json.Unmarshal(data, &r); err != nil {
 		return fail(call, llm.OutcomeError, true, "unparseable API response: "+err.Error())
+	}
+	if r.ModelVersion != "" {
+		call.Model = r.ModelVersion
 	}
 	call.PromptTokens = r.UsageMetadata.PromptTokenCount
 	call.CompletionTokens = r.UsageMetadata.CandidatesTokenCount

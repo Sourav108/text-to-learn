@@ -155,6 +155,19 @@ func TestSendsStructuredOutputRequestAndParsesTheResponse(t *testing.T) {
 	}
 }
 
+func TestRecordsTheConcreteModelVersionBehindAnAlias(t *testing.T) {
+	reply := `{"candidates":[{"content":{"parts":[{"text":"{}"}]},"finishReason":"STOP"}],
+		"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2},"modelVersion":"gemini-x-flash-lite-002"}`
+	srv := server(t, 200, reply, &capture{})
+	res, err := provider(t, srv.URL).GenerateLesson(context.Background(), llm.LessonRequest{LessonTitle: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Call.Model != "gemini-x-flash-lite-002" {
+		t.Fatalf("model %q, want the response's modelVersion", res.Call.Model)
+	}
+}
+
 func TestMapsFailures(t *testing.T) {
 	cases := []struct {
 		name      string

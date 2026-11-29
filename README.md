@@ -84,7 +84,8 @@ golangci-lint run ./...              # needs golangci-lint v2
 | `PORT` | `8081` | Listen port |
 | `CONTRACTS_DIR` | `../contracts` | Schemas; startup fails if any is missing or invalid |
 | `LLM_PROVIDER` | `fake` | `fake` or `gemini` |
-| `GEMINI_API_KEY`, `GEMINI_MODEL` | none | Required with `LLM_PROVIDER=gemini`. Use a key whose GCP project has no billing account. |
+| `GEMINI_API_KEY` | none | Required with `LLM_PROVIDER=gemini`. Use a key whose GCP project has no billing account. |
+| `GEMINI_MODEL` | `gemini-flash-lite-latest` | Flash-Lite has the most free-tier headroom (about 15 RPM / 500 requests a day; Flash about 5 RPM / 20 a day; Pro none). **Verify on the AI Studio rate limit page.** Set a concrete ID to pin a version; `usage.calls[].model` records the version that answered either way. |
 | `GENERATE_TIMEOUT` | `120s` | Budget for one whole course; the API waits `WORKER_READ_TIMEOUT` (150s) |
 | `LESSON_CONCURRENCY` | `4` | Lessons generated in parallel (1–12) |
 | `FAKE_SEED`, `FAKE_LATENCY`, `FAKE_LATENCY_JITTER`, `FAKE_FAILURE_RATE`, `FAKE_INVALID_JSON_RATE` | `1`, `200ms`, `0`, `0`, `0` | Fake provider behaviour; outcomes are reproducible for a given seed |
@@ -106,7 +107,7 @@ npm run validate
 
 ### Run everything in containers
 
-The `apps` profile builds and starts the API and the worker alongside the infrastructure. Both images build from the repo root (`docker build -f worker/Dockerfile .`), so the worker image carries the schemas from `contracts/`. The API calls the worker at `http://worker:8081`; the worker uses the fake provider unless `LLM_PROVIDER=gemini`, `GEMINI_API_KEY` and `GEMINI_MODEL` are set (for example in a git-ignored `deploy/compose/.env`). Without `AUTH0_*` set in your shell, the API starts with placeholder values: probes work, and authenticated calls return 401.
+The `apps` profile builds and starts the API and the worker alongside the infrastructure. Both images build from the repo root (`docker build -f worker/Dockerfile .`), so the worker image carries the schemas from `contracts/`. The API calls the worker at `http://worker:8081`; the worker uses the fake provider unless `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` are set (for example in a git-ignored `deploy/compose/.env`). Until the rate limiter lands (Milestone 3), use `LESSON_CONCURRENCY=1` with Gemini: a typical course is about 16 calls, and bursting them exceeds Flash-Lite's per-minute limit. Without `AUTH0_*` set in your shell, the API starts with placeholder values: probes work, and authenticated calls return 401.
 
 ```sh
 docker compose -f deploy/compose/docker-compose.yml --profile apps up -d --build --wait
