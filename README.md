@@ -114,6 +114,18 @@ curl localhost:8080/actuator/health/readiness
 curl localhost:8081/readyz
 ```
 
+### End-to-end test (also runs in CI)
+
+Drives `POST /courses` through the API to the real worker (fake provider), then checks Postgres and every `GET /lessons/{id}`. A throwaway key signs the tokens, and a static JWKS container stands in for Auth0, so the API's production JWT validation runs unchanged. Needs `openssl`, `perl`, `jq` and Node (`npm ci` in `contracts/`).
+
+```sh
+deploy/compose/e2e/jwt.sh keys
+docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml \
+  --profile apps up -d --build --wait
+deploy/compose/e2e/run.sh
+TOKEN=$(deploy/compose/e2e/jwt.sh token "e2e|me")   # for your own curl calls
+```
+
 ### Stop
 
 ```sh
@@ -141,4 +153,4 @@ docker run --rm -v "$PWD":/src -w /src/worker golangci/golangci-lint:v2.15.0 gol
 - **api:** `./gradlew check` on JDK 21.
 - **worker:** golangci-lint and `go test -race`.
 - **contracts:** fixture validation.
-- **compose:** brings up the full stack with the `apps` profile, fails unless every container reports healthy, then has the worker generate a course with the fake provider and checks that the API container can reach the worker.
+- **compose:** brings up the full stack (with the e2e issuer) and fails unless every container reports healthy. It then has the worker generate a course with the fake provider and runs the end-to-end test above.
