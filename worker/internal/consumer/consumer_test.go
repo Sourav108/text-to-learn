@@ -43,7 +43,9 @@ func newCluster(t *testing.T) string {
 	t.Helper()
 	c, err := kfake.NewCluster(kfake.NumBrokers(1),
 		kfake.SeedTopics(3, events.TopicCourseRequested, events.TopicCourseOutlined),
-		kfake.SeedTopics(1, events.DLQ(events.TopicCourseRequested)))
+		kfake.SeedTopics(12, events.TopicLessonRequested),
+		kfake.SeedTopics(6, events.TopicLessonCompleted),
+		kfake.SeedTopics(1, events.DLQ(events.TopicCourseRequested), events.DLQ(events.TopicLessonRequested)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +54,7 @@ func newCluster(t *testing.T) string {
 }
 
 // start creates a consumer and runs it until the test ends.
-func start(t *testing.T, broker string, gen OutlineGenerator, concurrency int) *Consumer {
+func start(t *testing.T, broker string, gen Generator, concurrency int) *Consumer {
 	t.Helper()
 	c, err := New(Config{
 		Brokers: []string{broker}, Group: group, Concurrency: concurrency, TaskTimeout: 10 * time.Second,
@@ -96,10 +98,10 @@ func client(t *testing.T, broker string) *kgo.Client {
 	return cl
 }
 
-// requested returns the course.requested fixture with fresh ids.
-func requested(t *testing.T) (value []byte, jobID, courseID string) {
+// fixture returns an event fixture with fresh ids, changed by edit.
+func fixture(t *testing.T, name string, edit func(m map[string]any)) (value []byte, jobID, courseID string) {
 	t.Helper()
-	b, err := os.ReadFile("../../../contracts/examples/events/course.requested.valid.json")
+	b, err := os.ReadFile("../../../contracts/examples/events/" + name + ".valid.json") //nolint:gosec // fixed test fixture names
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,6 +111,9 @@ func requested(t *testing.T) (value []byte, jobID, courseID string) {
 	}
 	jobID, courseID = events.NewUUIDv7(), events.NewUUIDv7()
 	m["eventId"], m["jobId"], m["courseId"] = events.NewUUIDv7(), jobID, courseID
+	if edit != nil {
+		edit(m)
+	}
 	value, err = json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
@@ -116,9 +121,30 @@ func requested(t *testing.T) (value []byte, jobID, courseID string) {
 	return value, jobID, courseID
 }
 
+// requested returns the course.requested fixture with fresh ids.
+func requested(t *testing.T) (value []byte, jobID, courseID string) {
+	t.Helper()
+	return fixture(t, events.TopicCourseRequested, nil)
+}
+
+// lessonRequested returns the lesson.requested fixture with fresh ids.
+func lessonRequested(t *testing.T) (value []byte, jobID, courseID, lessonID string) {
+	t.Helper()
+	lessonID = events.NewUUIDv7()
+	value, jobID, courseID = fixture(t, events.TopicLessonRequested, func(m map[string]any) {
+		m["payload"].(map[string]any)["lessonId"] = lessonID
+	})
+	return value, jobID, courseID, lessonID
+}
+
 func produce(t *testing.T, cl *kgo.Client, key string, value []byte) *kgo.Record {
 	t.Helper()
-	r := &kgo.Record{Topic: events.TopicCourseRequested, Key: []byte(key), Value: value}
+	return produceTo(t, cl, events.TopicCourseRequested, key, value)
+}
+
+func produceTo(t *testing.T, cl *kgo.Client, topic, key string, value []byte) *kgo.Record {
+	t.Helper()
+	r := &kgo.Record{Topic: topic, Key: []byte(key), Value: value}
 	if err := cl.ProduceSync(t.Context(), r).FirstErr(); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +204,7 @@ func awaitCommitted(t *testing.T, broker string, r *kgo.Record) {
 func TestReadyOnlyAfterJoiningTheGroup(t *testing.T) {
 	broker := newCluster(t)
 	c, err := New(Config{Brokers: []string{broker}, Group: group, Concurrency: 1, TaskTimeout: time.Second},
-		contractSet(t), generate.New(fake.New(fake.Config{}), contractSet(t), 1), quiet)
+		contractSet(t), generate.New(fake.New(fake.Config{}), contractSet(t)), quiet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +225,7 @@ func TestReadyOnlyAfterJoiningTheGroup(t *testing.T) {
 func TestCourseRequestedProducesAValidCourseOutlinedAndCommits(t *testing.T) {
 	broker := newCluster(t)
 	set := contractSet(t)
-	c := start(t, broker, generate.New(fake.New(fake.Config{Seed: 3}), set, 1), 4)
+	c := start(t, broker, generate.New(fake.New(fake.Config{Seed: 3}), set), 4)
 	awaitReady(t, c)
 
 	value, jobID, courseID := requested(t)
@@ -235,7 +261,7 @@ func TestCourseRequestedProducesAValidCourseOutlinedAndCommits(t *testing.T) {
 func TestAProviderFailurePublishesFailedWithUsage(t *testing.T) {
 	broker := newCluster(t)
 	set := contractSet(t)
-	c := start(t, broker, generate.New(fake.New(fake.Config{FailureRate: 1}), set, 1), 1)
+	c := start(t, broker, generate.New(fake.New(fake.Config{FailureRate: 1}), set), 1)
 	awaitReady(t, c)
 
 	value, _, courseID := requested(t)
@@ -321,6 +347,112 @@ func TestInvalidRecordsGoToTheDlq(t *testing.T) {
 	}
 }
 
+func TestLessonRequestedProducesAValidLessonCompletedKeyedByCourseAndCommits(t *testing.T) {
+	broker := newCluster(t)
+	set := contractSet(t)
+	c := start(t, broker, generate.New(fake.New(fake.Config{Seed: 3}), set), 4)
+	awaitReady(t, c)
+
+	value, jobID, courseID, lessonID := lessonRequested(t)
+	sent := produceTo(t, client(t, broker), events.TopicLessonRequested, lessonID, value)
+
+	out := await(t, broker, events.TopicLessonCompleted, func(r *kgo.Record) bool { return string(r.Key) == courseID })
+	if err := set.Validate(contracts.LessonCompleted, out.Value); err != nil {
+		t.Fatalf("lesson.completed violates its contract: %v", err)
+	}
+	var ev struct {
+		events.Envelope
+		Payload struct {
+			LessonID             string          `json:"lessonId"`
+			Revision             int             `json:"revision"`
+			Status               string          `json:"status"`
+			Content              json.RawMessage `json:"content"`
+			ContentSchemaVersion int             `json:"contentSchemaVersion"`
+			Usage                generate.Usage  `json:"usage"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(out.Value, &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Type != events.TopicLessonCompleted || ev.JobID != jobID || ev.CourseID != courseID || ev.Attempt != 1 {
+		t.Fatalf("envelope %+v", ev.Envelope)
+	}
+	p := ev.Payload
+	if p.LessonID != lessonID || p.Revision != 0 || p.Status != "SUCCEEDED" || p.ContentSchemaVersion != 1 ||
+		len(p.Usage.Calls) != 1 || p.Usage.Calls[0].Purpose != llm.PurposeLesson {
+		t.Fatalf("payload %+v", p)
+	}
+	var content struct {
+		Title string `json:"title"`
+	}
+	_ = json.Unmarshal(p.Content, &content)
+	if content.Title != "Consumer groups" { // the fixture's lessonTitle
+		t.Fatalf("content title %q", content.Title)
+	}
+	awaitCommitted(t, broker, sent)
+}
+
+func TestALessonFailurePublishesFailedWithUsage(t *testing.T) {
+	broker := newCluster(t)
+	set := contractSet(t)
+	c := start(t, broker, generate.New(fake.New(fake.Config{InvalidJSONRate: 1}), set), 1)
+	awaitReady(t, c)
+
+	value, _, courseID, lessonID := lessonRequested(t)
+	sent := produceTo(t, client(t, broker), events.TopicLessonRequested, lessonID, value)
+
+	out := await(t, broker, events.TopicLessonCompleted, func(r *kgo.Record) bool { return string(r.Key) == courseID })
+	if err := set.Validate(contracts.LessonCompleted, out.Value); err != nil {
+		t.Fatalf("contract: %v", err)
+	}
+	var ev struct {
+		Payload struct {
+			LessonID string          `json:"lessonId"`
+			Status   string          `json:"status"`
+			Content  json.RawMessage `json:"content"`
+			Error    events.Error    `json:"error"`
+			Usage    generate.Usage  `json:"usage"`
+		} `json:"payload"`
+	}
+	_ = json.Unmarshal(out.Value, &ev)
+	p := ev.Payload
+	if p.LessonID != lessonID || p.Status != "FAILED" || p.Content != nil || p.Error.Class != generate.ClassInvalidSyntax ||
+		len(p.Usage.Calls) != 1 || p.Usage.Calls[0].Outcome != llm.OutcomeInvalidSyntax {
+		t.Fatalf("payload %+v", p)
+	}
+	awaitCommitted(t, broker, sent)
+}
+
+func TestAnInvalidLessonRequestedGoesToItsDlqWithoutAnLLMCall(t *testing.T) {
+	broker := newCluster(t)
+	gen := &countingGen{}
+	c := start(t, broker, gen, 2)
+	awaitReady(t, c)
+	cl := client(t, broker)
+
+	unknown, _, _ := fixture(t, events.TopicLessonRequested, func(m map[string]any) { m["schemaVersion"] = 2 })
+	noTitle, _, _ := fixture(t, events.TopicLessonRequested, func(m map[string]any) {
+		delete(m["payload"].(map[string]any), "lessonTitle")
+	})
+	sentUnknown := produceTo(t, cl, events.TopicLessonRequested, "k-unknown", unknown)
+	sentInvalid := produceTo(t, cl, events.TopicLessonRequested, "k-no-title", noTitle)
+
+	for key, class := range map[string]string{"k-unknown": ClassUnknownSchemaVersion, "k-no-title": ClassInvalidEvent} {
+		dead := await(t, broker, events.DLQ(events.TopicLessonRequested), func(r *kgo.Record) bool { return string(r.Key) == key })
+		if got := header(dead, "error_class"); got != class {
+			t.Errorf("%s: error_class %q, want %q", key, got, class)
+		}
+		if got := header(dead, "source_topic"); got != events.TopicLessonRequested {
+			t.Errorf("%s: source_topic %q", key, got)
+		}
+	}
+	awaitCommitted(t, broker, sentUnknown)
+	awaitCommitted(t, broker, sentInvalid)
+	if n := gen.calls.Load(); n != 0 {
+		t.Fatalf("generator called %d times for invalid records", n)
+	}
+}
+
 func TestConcurrencyOneProcessesOneRecordAtATime(t *testing.T) {
 	for _, tc := range []struct {
 		concurrency int
@@ -361,7 +493,7 @@ func TestConcurrencyOneProcessesOneRecordAtATime(t *testing.T) {
 }
 
 // countingGen records calls and the most calls in flight at once, and
-// returns the contract fixture outline.
+// returns the contract fixture outline (lessons are not expected).
 type countingGen struct {
 	delay       time.Duration
 	calls       atomic.Int32
@@ -391,4 +523,9 @@ func (g *countingGen) Outline(ctx context.Context, _ generate.Request) (json.Raw
 	return b, generate.Usage{Calls: []llm.Call{{
 		Purpose: llm.PurposeOutline, Provider: "fake", Model: "fake", Outcome: llm.OutcomeOK,
 	}}}, nil
+}
+
+func (g *countingGen) Lesson(context.Context, llm.LessonRequest) (json.RawMessage, generate.Usage, error) {
+	g.calls.Add(1)
+	return nil, generate.Usage{}, errors.New("countingGen does not generate lessons")
 }

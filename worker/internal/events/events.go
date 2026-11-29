@@ -139,3 +139,32 @@ type CourseOutlined struct {
 	Usage   any             `json:"usage"`
 	Error   *Error          `json:"error,omitempty"`
 }
+
+// LessonRequested is the lesson.requested payload.
+type LessonRequested struct {
+	LessonID            string   `json:"lessonId"`
+	CourseTitle         string   `json:"courseTitle"`
+	ModuleTitle         string   `json:"moduleTitle"`
+	ModuleObjectives    []string `json:"moduleObjectives"`
+	LessonTitle         string   `json:"lessonTitle"`
+	SiblingLessonTitles []string `json:"siblingLessonTitles"`
+	PromptVersion       int      `json:"promptVersion"`
+	IsRegeneration      bool     `json:"isRegeneration"`
+	Revision            int      `json:"revision"`
+}
+
+// ContentSchemaVersion is the version of contracts/llm/lesson-content that
+// lesson.completed content follows.
+const ContentSchemaVersion = 1
+
+// LessonCompleted is the lesson.completed payload. Content is set when
+// Status is SUCCEEDED, Error when FAILED.
+type LessonCompleted struct {
+	LessonID             string          `json:"lessonId"`
+	Revision             int             `json:"revision"`
+	Status               string          `json:"status"`
+	Content              json.RawMessage `json:"content,omitempty"`
+	ContentSchemaVersion int             `json:"contentSchemaVersion"`
+	Usage                any             `json:"usage"`
+	Error                *Error          `json:"error,omitempty"`
+}

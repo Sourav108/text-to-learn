@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"testing"
 	"time"
 
@@ -23,7 +22,9 @@ func cluster(t *testing.T) string {
 	t.Helper()
 	c, err := kfake.NewCluster(kfake.NumBrokers(1),
 		kfake.SeedTopics(3, "course.requested", "course.outlined"),
-		kfake.SeedTopics(1, "course.requested.dlq"))
+		kfake.SeedTopics(12, "lesson.requested"),
+		kfake.SeedTopics(6, "lesson.completed"),
+		kfake.SeedTopics(1, "course.requested.dlq", "lesson.requested.dlq"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,11 +69,10 @@ func status(t *testing.T, method, url string, body []byte) int {
 }
 
 // TestRunsJoinsTheGroupAndShutsDown starts the real worker against an
-// in-process Kafka: /readyz turns 200 once the consumer joins its group, the
-// dev-only POST /v1/generate works when enabled, and cancelling the context
-// shuts everything down cleanly.
+// in-process Kafka: /readyz turns 200 once the consumer joins its group, and
+// cancelling the context shuts everything down cleanly.
 func TestRunsJoinsTheGroupAndShutsDown(t *testing.T) {
-	cfg := testConfig(t, map[string]string{"KAFKA_BROKERS": cluster(t), "DEV_GENERATE_ENDPOINT": "true"})
+	cfg := testConfig(t, map[string]string{"KAFKA_BROKERS": cluster(t)})
 	a, err := build(cfg, quiet)
 	if err != nil {
 		t.Fatal(err)
@@ -85,14 +85,10 @@ func TestRunsJoinsTheGroupAndShutsDown(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, ln, a, cfg.WriteTimeout(), quiet) }()
+	go func() { done <- run(ctx, ln, a, quiet) }()
 
 	base := "http://" + ln.Addr().String()
 	awaitReady(t, base+"/readyz")
-	body, _ := os.ReadFile("../../../contracts/examples/http/generate-request.valid.json")
-	if code := status(t, http.MethodPost, base+"/v1/generate", body); code != http.StatusOK {
-		t.Fatalf("generate status %d", code)
-	}
 
 	cancel()
 	select {
@@ -108,9 +104,9 @@ func TestRunsJoinsTheGroupAndShutsDown(t *testing.T) {
 	}
 }
 
-// TestNotReadyWithoutKafkaAndNoGenerateByDefault: with no broker the worker
-// is alive but not ready, and POST /v1/generate is not served.
-func TestNotReadyWithoutKafkaAndNoGenerateByDefault(t *testing.T) {
+// TestNotReadyWithoutKafka: with no broker the worker is alive but not
+// ready, and serves nothing but the probes.
+func TestNotReadyWithoutKafka(t *testing.T) {
 	cfg := testConfig(t, nil)
 	a, err := build(cfg, quiet)
 	if err != nil {
@@ -124,7 +120,7 @@ func TestNotReadyWithoutKafkaAndNoGenerateByDefault(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, ln, a, cfg.WriteTimeout(), quiet) }()
+	go func() { done <- run(ctx, ln, a, quiet) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -137,9 +133,8 @@ func TestNotReadyWithoutKafkaAndNoGenerateByDefault(t *testing.T) {
 	if code := status(t, http.MethodGet, base+"/readyz", nil); code != http.StatusServiceUnavailable {
 		t.Fatalf("readyz without Kafka: %d, want 503", code)
 	}
-	body, _ := os.ReadFile("../../../contracts/examples/http/generate-request.valid.json")
-	if code := status(t, http.MethodPost, base+"/v1/generate", body); code != http.StatusNotFound {
-		t.Fatalf("generate without DEV_GENERATE_ENDPOINT: %d, want 404", code)
+	if code := status(t, http.MethodPost, base+"/v1/generate", []byte(`{}`)); code != http.StatusNotFound {
+		t.Fatalf("POST /v1/generate: %d, want 404 (removed with the API's sync mode)", code)
 	}
 }
 

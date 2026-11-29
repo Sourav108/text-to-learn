@@ -16,7 +16,6 @@ COPY --from=build /out/worker /worker
 # Schemas the worker validates against; it fails fast at startup if any is missing or invalid.
 COPY contracts/llm /contracts/llm
 COPY contracts/events /contracts/events
-COPY contracts/http /contracts/http
 ENV CONTRACTS_DIR=/contracts
 EXPOSE 8081
 ENTRYPOINT ["/worker"]

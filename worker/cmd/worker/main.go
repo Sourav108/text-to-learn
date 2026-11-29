@@ -1,11 +1,10 @@
 // Command worker is the Text-to-Learn generation worker.
 //
 // It is a Kafka consumer group member (see internal/consumer): it consumes
-// course.requested, generates the outline with the configured LLM provider
-// (fake or Gemini) and publishes course.outlined. It serves /healthz and
-// /readyz (ready once it has joined its consumer group). With
-// DEV_GENERATE_ENDPOINT=true it also serves POST /v1/generate, a whole-course
-// provider smoke test for development.
+// course.requested and lesson.requested, generates the outline or the lesson
+// with the configured LLM provider (fake or Gemini), and publishes
+// course.outlined or lesson.completed. Over HTTP it serves only /healthz and
+// /readyz (ready once it has joined its consumer group).
 package main
 
 import (
@@ -31,7 +30,11 @@ import (
 	"github.com/Sourav108/text-to-learn/worker/internal/llm/gemini"
 )
 
-const shutdownTimeout = 10 * time.Second
+const (
+	shutdownTimeout = 10 * time.Second
+	// writeTimeout covers the probe responses, the only HTTP traffic.
+	writeTimeout = 10 * time.Second
+)
 
 func main() {
 	healthcheck := flag.Bool("healthcheck", false, "probe the local /readyz endpoint and exit 0 if ready (for container healthchecks, which gate dependent services)")
@@ -70,7 +73,7 @@ func main() {
 		logger.Error("listen failed", "err", err)
 		os.Exit(1)
 	}
-	if err := run(ctx, ln, a, cfg.WriteTimeout(), logger); err != nil {
+	if err := run(ctx, ln, a, logger); err != nil {
 		logger.Error("worker stopped with error", "err", err)
 		os.Exit(1)
 	}
@@ -112,7 +115,7 @@ func build(cfg config.Config, logger *slog.Logger) (*app, error) {
 			FailureRate: cfg.FakeFailureRate, InvalidJSONRate: cfg.FakeInvalidJSONRate,
 		})
 	}
-	gen := generate.New(provider, set, cfg.LessonConcurrency)
+	gen := generate.New(provider, set)
 	c, err := consumer.New(consumer.Config{
 		Brokers: cfg.KafkaBrokers, Group: cfg.KafkaGroup, Concurrency: cfg.ConsumerConcurrency,
 		TaskTimeout: cfg.GenerateTimeout, Provider: provider.Name(), WorkerVersion: cfg.WorkerVersion,
@@ -120,20 +123,15 @@ func build(cfg config.Config, logger *slog.Logger) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
-	opts := httpapi.Options{Ready: c.Ready, Contracts: set, Timeout: cfg.GenerateTimeout, Log: logger}
-	if cfg.DevGenerateEndpoint {
-		opts.Generator = gen
-		logger.Warn("DEV_GENERATE_ENDPOINT is on: serving POST /v1/generate (development only)")
-	}
 	logger.Info("worker configured", "provider", provider.Name(), "contracts", cfg.ContractsDir,
 		"brokers", cfg.KafkaBrokers, "group", cfg.KafkaGroup, "consumerConcurrency", cfg.ConsumerConcurrency,
-		"generateTimeout", cfg.GenerateTimeout, "devGenerateEndpoint", cfg.DevGenerateEndpoint)
-	return &app{handler: httpapi.New(opts), consumer: c}, nil
+		"generateTimeout", cfg.GenerateTimeout)
+	return &app{handler: httpapi.New(c.Ready), consumer: c}, nil
 }
 
 // run serves HTTP on ln and runs the consumer until ctx is cancelled (or the
 // consumer fails), then shuts both down gracefully.
-func run(ctx context.Context, ln net.Listener, a *app, writeTimeout time.Duration, logger *slog.Logger) error {
+func run(ctx context.Context, ln net.Listener, a *app, logger *slog.Logger) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	consumerErr := make(chan error, 1)

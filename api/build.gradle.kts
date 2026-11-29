@@ -59,9 +59,7 @@ tasks.test {
     systemProperty("contracts.dir", rootProject.projectDir.resolve("../contracts").canonicalPath)
     inputs.dir("../contracts/llm")
     inputs.dir("../contracts/examples/llm")
-    inputs.dir("../contracts/http")
     inputs.dir("../contracts/events")
-    inputs.dir("../contracts/examples/http")
     inputs.dir("../contracts/examples/events")
     // The integration tests create topics from the same declaration as compose and k8s.
     systemProperty("topics.file", rootProject.projectDir.resolve("../deploy/kafka/topics.txt").canonicalPath)

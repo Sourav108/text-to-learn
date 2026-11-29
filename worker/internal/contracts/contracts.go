@@ -19,20 +19,16 @@ import (
 
 // Names of the schemas the worker uses, relative to the contracts directory.
 const (
-	CourseOutline    = "llm/course-outline.schema.json"
-	LessonContent    = "llm/lesson-content.schema.json"
-	GenerateRequest  = "http/generate-request.schema.json"
-	GenerateResponse = "http/generate-response.schema.json"
-	GenerateError    = "http/generate-error.schema.json"
-	CourseRequested  = "events/course.requested.schema.json"
-	CourseOutlined   = "events/course.outlined.schema.json"
-	LessonRequested  = "events/lesson.requested.schema.json"
-	LessonCompleted  = "events/lesson.completed.schema.json"
+	CourseOutline   = "llm/course-outline.schema.json"
+	LessonContent   = "llm/lesson-content.schema.json"
+	CourseRequested = "events/course.requested.schema.json"
+	CourseOutlined  = "events/course.outlined.schema.json"
+	LessonRequested = "events/lesson.requested.schema.json"
+	LessonCompleted = "events/lesson.completed.schema.json"
 )
 
 var required = []string{
-	CourseOutline, LessonContent, GenerateRequest, GenerateResponse, GenerateError,
-	CourseRequested, CourseOutlined, LessonRequested, LessonCompleted,
+	CourseOutline, LessonContent, CourseRequested, CourseOutlined, LessonRequested, LessonCompleted,
 }
 
 // ForEvent returns the contract of an event type ("course.requested", ...),
@@ -83,7 +79,7 @@ func (e *ValidationError) Error() string {
 	return fmt.Sprintf("%s violates %s (%s): %s", "document", e.Contract, kind, e.Detail)
 }
 
-// Load reads every *.schema.json under dir/{llm,events,http}, registers them
+// Load reads every *.schema.json under dir/{llm,events}, registers them
 // by their $id so cross-file $refs resolve, and compiles the ones the worker needs.
 func Load(dir string) (*Set, error) {
 	c := jsonschema.NewCompiler()
@@ -91,7 +87,7 @@ func Load(dir string) (*Set, error) {
 
 	idByName := map[string]string{}
 	raw := map[string]map[string]any{}
-	for _, sub := range []string{"llm", "events", "http"} {
+	for _, sub := range []string{"llm", "events"} {
 		root := filepath.Join(dir, sub)
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {

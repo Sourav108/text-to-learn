@@ -46,12 +46,6 @@ type Config struct {
 	// WorkerVersion is reported in DLQ headers.
 	WorkerVersion string
 
-	// DevGenerateEndpoint serves POST /v1/generate, a whole-course provider
-	// smoke test for development. Off by default; the API never calls it.
-	DevGenerateEndpoint bool
-	// LessonConcurrency bounds parallel lesson calls in POST /v1/generate.
-	LessonConcurrency int
-
 	FakeSeed            uint64
 	FakeLatency         time.Duration
 	FakeJitter          time.Duration
@@ -63,26 +57,18 @@ type Config struct {
 	GeminiBaseURL string
 }
 
-// WriteTimeout is the HTTP server write timeout: long enough for a whole
-// synchronous generation plus encoding the response.
-func (c Config) WriteTimeout() time.Duration {
-	return c.GenerateTimeout + 15*time.Second
-}
-
 // Load reads the configuration through getenv (os.Getenv in production).
 func Load(getenv func(string) string) (Config, error) {
 	r := reader{getenv: getenv}
 	c := Config{
-		Port:              r.str("PORT", "8081"),
-		ContractsDir:      r.str("CONTRACTS_DIR", "../contracts"),
-		Provider:          r.str("LLM_PROVIDER", ProviderFake),
-		GenerateTimeout:   r.duration("GENERATE_TIMEOUT", 120*time.Second),
-		LessonConcurrency: r.integer("LESSON_CONCURRENCY", 4),
+		Port:            r.str("PORT", "8081"),
+		ContractsDir:    r.str("CONTRACTS_DIR", "../contracts"),
+		Provider:        r.str("LLM_PROVIDER", ProviderFake),
+		GenerateTimeout: r.duration("GENERATE_TIMEOUT", 120*time.Second),
 
-		KafkaBrokers:        r.list("KAFKA_BROKERS", "localhost:9092"),
-		KafkaGroup:          r.str("KAFKA_GROUP", "ttl-worker"),
-		WorkerVersion:       r.str("WORKER_VERSION", "dev"),
-		DevGenerateEndpoint: r.boolean("DEV_GENERATE_ENDPOINT"),
+		KafkaBrokers:  r.list("KAFKA_BROKERS", "localhost:9092"),
+		KafkaGroup:    r.str("KAFKA_GROUP", "ttl-worker"),
+		WorkerVersion: r.str("WORKER_VERSION", "dev"),
 
 		FakeSeed:            uint64(r.integer("FAKE_SEED", 1)), //nolint:gosec // validated non-negative below
 		FakeLatency:         r.duration("FAKE_LATENCY", 200*time.Millisecond),
@@ -99,9 +85,6 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if c.GenerateTimeout <= 0 {
 		r.errs = append(r.errs, errors.New("GENERATE_TIMEOUT must be positive"))
-	}
-	if c.LessonConcurrency < 1 || c.LessonConcurrency > 12 {
-		r.errs = append(r.errs, errors.New("LESSON_CONCURRENCY must be between 1 and 12"))
 	}
 	if c.FakeLatency < 0 || c.FakeJitter < 0 {
 		r.errs = append(r.errs, errors.New("FAKE_LATENCY and FAKE_LATENCY_JITTER must be >= 0"))
@@ -153,18 +136,6 @@ func (r *reader) list(key, def string) []string {
 		}
 	}
 	return out
-}
-
-func (r *reader) boolean(key string) bool {
-	v := r.getenv(key)
-	if v == "" {
-		return false
-	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		r.errs = append(r.errs, fmt.Errorf("%s must be true or false, got %q", key, v))
-	}
-	return b
 }
 
 func (r *reader) duration(key string, def time.Duration) time.Duration {

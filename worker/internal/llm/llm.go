@@ -54,19 +54,19 @@ type OutlineRequest struct {
 	Constraints   Constraints
 }
 
-// LessonRequest asks for one lesson's content.
+// LessonRequest asks for one lesson's content (the lesson.requested payload).
 type LessonRequest struct {
-	TopicNorm           string
+	// LessonID and Revision identify the lesson version; adapters may use
+	// them (the fake adapter derives its deterministic randomness from them,
+	// so a redelivered task gives the same result).
+	LessonID            string
+	Revision            int
 	PromptVersion       int
 	CourseTitle         string
 	ModuleTitle         string
 	ModuleObjectives    []string
 	LessonTitle         string
 	SiblingLessonTitles []string
-	// ModuleIndex and LessonIndex are zero-based positions; adapters may use
-	// them (the fake adapter derives its deterministic randomness from them).
-	ModuleIndex int
-	LessonIndex int
 }
 
 // RepairRequest asks the model to fix output that failed validation.

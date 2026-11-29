@@ -15,8 +15,7 @@ func TestDefaultsRunTheFakeProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Provider != ProviderFake || c.Port != "8081" || c.GenerateTimeout != 120*time.Second ||
-		c.LessonConcurrency != 4 || c.WriteTimeout() != 135*time.Second {
+	if c.Provider != ProviderFake || c.Port != "8081" || c.GenerateTimeout != 120*time.Second {
 		t.Fatalf("%+v", c)
 	}
 }
@@ -60,11 +59,10 @@ func TestRejectsInvalidSettings(t *testing.T) {
 		"rate not a number":    {"FAKE_INVALID_JSON_RATE": "lots"},
 		"bad duration":         {"FAKE_LATENCY": "fast"},
 		"zero timeout":         {"GENERATE_TIMEOUT": "0s"},
-		"too much concurrency": {"LESSON_CONCURRENCY": "50"},
+		"too much concurrency": {"CONSUMER_CONCURRENCY": "65"},
 		"negative seed":        {"FAKE_SEED": "-1"},
 		"no brokers":           {"KAFKA_BROKERS": " , "},
 		"zero consumers":       {"CONSUMER_CONCURRENCY": "0"},
-		"dev flag not a bool":  {"DEV_GENERATE_ENDPOINT": "sometimes"},
 		// Real providers process one record at a time until the rate limiter (M3).
 		"parallel gemini": {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "k", "CONSUMER_CONCURRENCY": "4"},
 	}
@@ -78,13 +76,13 @@ func TestRejectsInvalidSettings(t *testing.T) {
 }
 
 func TestGeminiConfigDoesNotLeakTheKeyInErrors(t *testing.T) {
-	_, err := Load(env(map[string]string{"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "secret-key", "LESSON_CONCURRENCY": "0"}))
+	_, err := Load(env(map[string]string{"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "secret-key", "CONSUMER_CONCURRENCY": "0"}))
 	if err == nil || strings.Contains(err.Error(), "secret-key") {
 		t.Fatalf("err = %v", err)
 	}
 }
 
-func TestKafkaDefaultsAndDevEndpointOff(t *testing.T) {
+func TestKafkaDefaults(t *testing.T) {
 	c, err := Load(env(nil))
 	if err != nil {
 		t.Fatal(err)
@@ -92,17 +90,14 @@ func TestKafkaDefaultsAndDevEndpointOff(t *testing.T) {
 	if len(c.KafkaBrokers) != 1 || c.KafkaBrokers[0] != "localhost:9092" || c.KafkaGroup != "ttl-worker" {
 		t.Fatalf("kafka defaults: %+v", c)
 	}
-	if c.DevGenerateEndpoint {
-		t.Fatal("POST /v1/generate must be off unless DEV_GENERATE_ENDPOINT=true")
-	}
 	if c.ConsumerConcurrency != DefaultFakeConsumerConcurrency {
 		t.Fatalf("fake provider concurrency %d", c.ConsumerConcurrency)
 	}
-	c, err = Load(env(map[string]string{"KAFKA_BROKERS": "a:9092, b:9092", "DEV_GENERATE_ENDPOINT": "true"}))
+	c, err = Load(env(map[string]string{"KAFKA_BROKERS": "a:9092, b:9092"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.KafkaBrokers) != 2 || c.KafkaBrokers[1] != "b:9092" || !c.DevGenerateEndpoint {
+	if len(c.KafkaBrokers) != 2 || c.KafkaBrokers[1] != "b:9092" {
 		t.Fatalf("%+v", c)
 	}
 }

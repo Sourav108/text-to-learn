@@ -3,6 +3,7 @@ package fake
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,8 +26,8 @@ var outlineReq = llm.OutlineRequest{
 }
 
 func lessonReq(m, l int) llm.LessonRequest {
-	return llm.LessonRequest{TopicNorm: "kafka", PromptVersion: 1, CourseTitle: "Introduction to Kafka",
-		ModuleTitle: "Module 1", LessonTitle: "Lesson title", ModuleIndex: m, LessonIndex: l}
+	return llm.LessonRequest{LessonID: fmt.Sprintf("lesson-%d-%d", m, l), PromptVersion: 1,
+		CourseTitle: "Introduction to Kafka", ModuleTitle: "Module 1", LessonTitle: "Lesson title"}
 }
 
 func TestOutputIsValidAgainstTheContracts(t *testing.T) {

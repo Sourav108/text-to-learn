@@ -56,7 +56,7 @@ func (p *Provider) GenerateOutline(ctx context.Context, req llm.OutlineRequest) 
 
 // GenerateLesson implements llm.Provider.
 func (p *Provider) GenerateLesson(ctx context.Context, req llm.LessonRequest) (llm.Result, error) {
-	key := fmt.Sprintf("lesson|%s|%d|%d|%d", req.TopicNorm, req.PromptVersion, req.ModuleIndex, req.LessonIndex)
+	key := fmt.Sprintf("lesson|%s|%d|%d", req.LessonID, req.Revision, req.PromptVersion)
 	return p.call(ctx, llm.PurposeLesson, key, prompt.Lesson(req), func(r *rand.Rand) any {
 		return lesson(r, req.LessonTitle)
 	})

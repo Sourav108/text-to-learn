@@ -50,7 +50,7 @@ func TestGeminiSmoke(t *testing.T) {
 	}
 
 	les, err := p.GenerateLesson(ctx, llm.LessonRequest{
-		TopicNorm: "binary search", PromptVersion: 1, CourseTitle: "Binary search",
+		LessonID: "smoke-lesson", PromptVersion: 1, CourseTitle: "Binary search",
 		ModuleTitle: "Foundations", ModuleObjectives: []string{"Explain how binary search halves the search space"},
 		LessonTitle: "Why sorted input matters",
 	})

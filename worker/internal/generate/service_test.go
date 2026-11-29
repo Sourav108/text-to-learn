@@ -27,75 +27,58 @@ var req = Request{
 	Constraints: llm.Constraints{Modules: llm.Range{Min: 3, Max: 6}, LessonsPerModule: llm.Range{Min: 3, Max: 5}},
 }
 
-func TestGeneratesACourseThatSatisfiesTheResponseContract(t *testing.T) {
+var lessonReq = llm.LessonRequest{
+	LessonID: "01937a8e-0000-7000-8000-000000000003", PromptVersion: 1,
+	CourseTitle: "Introduction to Kafka", ModuleTitle: "Consuming messages",
+	ModuleObjectives: []string{"Explain consumer groups"}, LessonTitle: "Consumer groups",
+	SiblingLessonTitles: []string{"Consumer basics", "Offsets and commits"},
+}
+
+func TestOutlineSatisfiesTheContractAndRecordsOneCall(t *testing.T) {
 	s := set(t)
-	resp, err := New(fake.New(fake.Config{Seed: 3}), s, 4).Generate(context.Background(), req)
+	raw, usage, err := New(fake.New(fake.Config{Seed: 3}), s).Outline(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := json.Marshal(resp)
-	if err != nil {
-		t.Fatal(err)
+	if err := s.Validate(contracts.CourseOutline, raw); err != nil {
+		t.Fatalf("outline violates its contract: %v", err)
 	}
-	if err := s.Validate(contracts.GenerateResponse, body); err != nil {
-		t.Fatalf("response violates its contract: %v", err)
-	}
-	var outline Outline
-	_ = json.Unmarshal(resp.Outline, &outline)
-	lessons := 0
-	for m, mod := range outline.Modules {
-		if len(resp.Lessons[m]) != len(mod.Lessons) {
-			t.Fatalf("module %d: %d lessons for %d outline entries", m, len(resp.Lessons[m]), len(mod.Lessons))
-		}
-		lessons += len(mod.Lessons)
-	}
-	if got := len(resp.Usage.Calls); got != lessons+1 {
-		t.Fatalf("%d calls recorded, want %d", got, lessons+1)
-	}
-	for _, c := range resp.Usage.Calls {
-		if c.Outcome != llm.OutcomeOK || c.Provider != "fake" {
-			t.Fatalf("call %+v", c)
-		}
+	if len(usage.Calls) != 1 || usage.Calls[0].Purpose != llm.PurposeOutline || usage.Calls[0].Outcome != llm.OutcomeOK {
+		t.Fatalf("usage %+v", usage)
 	}
 }
 
-func TestLessonsRunInParallel(t *testing.T) {
-	p := fake.New(fake.Config{Seed: 3, Latency: 100 * time.Millisecond})
-	start := time.Now()
-	resp, err := New(p, set(t), 12).Generate(context.Background(), req)
+func TestLessonSatisfiesTheContractAndKeepsTheRequestedTitle(t *testing.T) {
+	s := set(t)
+	raw, usage, err := New(fake.New(fake.Config{Seed: 3}), s).Lesson(context.Background(), lessonReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lessons := len(resp.Usage.Calls) - 1
-	// Sequential would take (1 + lessons) * 100ms; parallel takes about 2 * 100ms.
-	if elapsed := time.Since(start); elapsed > time.Duration(lessons)*100*time.Millisecond/2 {
-		t.Fatalf("%d lessons took %v; not parallel", lessons, elapsed)
+	if err := s.Validate(contracts.LessonContent, raw); err != nil {
+		t.Fatalf("lesson violates its contract: %v", err)
+	}
+	var parsed Lesson
+	_ = json.Unmarshal(raw, &parsed)
+	if parsed.Title != lessonReq.LessonTitle {
+		t.Fatalf("title %q", parsed.Title)
+	}
+	if len(usage.Calls) != 1 || usage.Calls[0].Purpose != llm.PurposeLesson || usage.Calls[0].Provider != "fake" {
+		t.Fatalf("usage %+v", usage)
 	}
 }
 
-// scripted wraps the fake provider and replaces one lesson's output.
+// scripted wraps the fake provider and replaces the lesson output.
 type scripted struct {
 	*fake.Provider
-	lesson func(llm.LessonRequest, llm.Result) (llm.Result, error)
+	lesson func(llm.Result) (llm.Result, error)
 }
 
 func (s scripted) GenerateLesson(ctx context.Context, r llm.LessonRequest) (llm.Result, error) {
 	res, err := s.Provider.GenerateLesson(ctx, r)
-	if err != nil || r.ModuleIndex != 1 || r.LessonIndex != 0 {
+	if err != nil {
 		return res, err
 	}
-	return s.lesson(r, res)
-}
-
-func run(t *testing.T, lesson func(llm.LessonRequest, llm.Result) (llm.Result, error)) *Failure {
-	t.Helper()
-	p := scripted{Provider: fake.New(fake.Config{Seed: 3}), lesson: lesson}
-	_, err := New(p, set(t), 1).Generate(context.Background(), req)
-	var f *Failure
-	if !errors.As(err, &f) {
-		t.Fatalf("want *Failure, got %v", err)
-	}
-	return f
+	return s.lesson(res)
 }
 
 func mutate(res llm.Result, change func(map[string]any)) llm.Result {
@@ -106,41 +89,41 @@ func mutate(res llm.Result, change func(map[string]any)) llm.Result {
 	return res
 }
 
-func TestEveryResponseIsValidatedAgainstTheFullContract(t *testing.T) {
+func TestEveryLessonIsValidatedAgainstTheFullContract(t *testing.T) {
 	cases := []struct {
 		name    string
-		lesson  func(llm.LessonRequest, llm.Result) (llm.Result, error)
+		lesson  func(llm.Result) (llm.Result, error)
 		class   string
 		outcome llm.Outcome
 		msg     string
 	}{
-		{"truncated JSON", func(_ llm.LessonRequest, r llm.Result) (llm.Result, error) {
+		{"truncated JSON", func(r llm.Result) (llm.Result, error) {
 			r.Raw = r.Raw[:len(r.Raw)/2]
 			return r, nil
-		}, ClassInvalidSyntax, llm.OutcomeInvalidSyntax, "lesson 2.1: response is not valid JSON"},
-		{"schema violation a provider schema would not catch", func(_ llm.LessonRequest, r llm.Result) (llm.Result, error) {
+		}, ClassInvalidSyntax, llm.OutcomeInvalidSyntax, "lesson: response is not valid JSON"},
+		{"schema violation a provider schema would not catch", func(r llm.Result) (llm.Result, error) {
 			// additionalProperties is dropped from what Gemini is sent; the contract still forbids it.
 			return mutate(r, func(d map[string]any) { d["extra"] = true }), nil
-		}, ClassInvalidSchema, llm.OutcomeInvalidSchema, "lesson 2.1"},
-		{"heading level the derived range allows but the contract does not", func(_ llm.LessonRequest, r llm.Result) (llm.Result, error) {
+		}, ClassInvalidSchema, llm.OutcomeInvalidSchema, "lesson"},
+		{"heading level the derived range allows but the contract does not", func(r llm.Result) (llm.Result, error) {
 			return mutate(r, func(d map[string]any) {
 				d["blocks"].([]any)[0].(map[string]any)["level"] = 2.5
 			}), nil
-		}, ClassInvalidSchema, llm.OutcomeInvalidSchema, "lesson 2.1"},
-		{"duplicate MCQ options", func(_ llm.LessonRequest, r llm.Result) (llm.Result, error) {
+		}, ClassInvalidSchema, llm.OutcomeInvalidSchema, "lesson"},
+		{"duplicate MCQ options", func(r llm.Result) (llm.Result, error) {
 			return mutate(r, func(d map[string]any) {
 				d["mcqs"].([]any)[0].(map[string]any)["options"] = []string{"A", "B", "a", "D"}
 			}), nil
 		}, ClassInvalidSemantic, llm.OutcomeInvalidSemantic, "duplicate option"},
-		{"wrong lesson title", func(_ llm.LessonRequest, r llm.Result) (llm.Result, error) {
+		{"wrong lesson title", func(r llm.Result) (llm.Result, error) {
 			return mutate(r, func(d map[string]any) { d["title"] = "Something else entirely" }), nil
 		}, ClassInvalidSemantic, llm.OutcomeInvalidSemantic, "does not match requested"},
-		{"rate limited", func(_ llm.LessonRequest, r llm.Result) (llm.Result, error) {
+		{"rate limited", func(r llm.Result) (llm.Result, error) {
 			c := r.Call
 			c.Outcome = llm.OutcomeRateLimited
 			return llm.Result{}, &llm.Error{Outcome: llm.OutcomeRateLimited, Retryable: true, Msg: "quota", Call: c}
 		}, ClassRateLimited, llm.OutcomeRateLimited, "quota"},
-		{"safety block", func(_ llm.LessonRequest, r llm.Result) (llm.Result, error) {
+		{"safety block", func(r llm.Result) (llm.Result, error) {
 			c := r.Call
 			c.Outcome = llm.OutcomeSafety
 			return llm.Result{}, &llm.Error{Outcome: llm.OutcomeSafety, Msg: "blocked", Call: c}
@@ -148,16 +131,17 @@ func TestEveryResponseIsValidatedAgainstTheFullContract(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := run(t, tc.lesson)
+			p := scripted{Provider: fake.New(fake.Config{Seed: 3}), lesson: tc.lesson}
+			_, usage, err := New(p, set(t)).Lesson(context.Background(), lessonReq)
+			var f *Failure
+			if !errors.As(err, &f) {
+				t.Fatalf("want *Failure, got %v", err)
+			}
 			if f.Class != tc.class || !strings.Contains(f.Msg, tc.msg) {
 				t.Fatalf("got %s: %s", f.Class, f.Msg)
 			}
-			last := f.Usage.Calls[len(f.Usage.Calls)-1]
-			if last.Outcome != tc.outcome {
-				t.Fatalf("failing call recorded as %s, want %s", last.Outcome, tc.outcome)
-			}
-			if f.Usage.Calls[0].Purpose != llm.PurposeOutline || f.Usage.Calls[0].Outcome != llm.OutcomeOK {
-				t.Fatalf("outline call not recorded: %+v", f.Usage.Calls[0])
+			if len(usage.Calls) != 1 || usage.Calls[0].Outcome != tc.outcome {
+				t.Fatalf("failing call recorded as %+v, want outcome %s", usage.Calls, tc.outcome)
 			}
 		})
 	}
@@ -168,10 +152,13 @@ func TestOutlineOutsideTheRequestedBoundsIsSemanticallyInvalid(t *testing.T) {
 	narrow.Constraints.Modules = llm.Range{Min: 5, Max: 6}
 	// The fake respects bounds, so ask it for 3 modules and check against 5-6.
 	p := boundsLiar{fake.New(fake.Config{Seed: 1})}
-	_, err := New(p, set(t), 1).Generate(context.Background(), narrow)
+	_, usage, err := New(p, set(t)).Outline(context.Background(), narrow)
 	var f *Failure
 	if !errors.As(err, &f) || f.Class != ClassInvalidSemantic || !strings.Contains(f.Msg, "modules, want 5-6") {
 		t.Fatalf("got %v", err)
+	}
+	if len(usage.Calls) != 1 || usage.Calls[0].Outcome != llm.OutcomeInvalidSemantic {
+		t.Fatalf("usage %+v", usage)
 	}
 }
 
@@ -185,7 +172,7 @@ func (b boundsLiar) GenerateOutline(ctx context.Context, r llm.OutlineRequest) (
 func TestTimeoutIsReportedAsTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, err := New(fake.New(fake.Config{Seed: 1, Latency: time.Second}), set(t), 4).Generate(ctx, req)
+	_, _, err := New(fake.New(fake.Config{Seed: 1, Latency: time.Second}), set(t)).Lesson(ctx, lessonReq)
 	var f *Failure
 	if !errors.As(err, &f) || f.Class != ClassTimeout {
 		t.Fatalf("got %v", err)
@@ -193,9 +180,22 @@ func TestTimeoutIsReportedAsTimeout(t *testing.T) {
 }
 
 func TestInjectedProviderFailuresSurfaceAsProviderErrors(t *testing.T) {
-	_, err := New(fake.New(fake.Config{Seed: 1, FailureRate: 1}), set(t), 4).Generate(context.Background(), req)
-	var f *Failure
-	if !errors.As(err, &f) || f.Class != ClassProviderError || len(f.Usage.Calls) != 1 || f.Usage.Calls[0].Outcome != llm.OutcomeError {
-		t.Fatalf("got %+v", err)
+	for name, call := range map[string]func(*Service) (Usage, error){
+		"outline": func(s *Service) (Usage, error) {
+			_, u, err := s.Outline(context.Background(), req)
+			return u, err
+		},
+		"lesson": func(s *Service) (Usage, error) {
+			_, u, err := s.Lesson(context.Background(), lessonReq)
+			return u, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			usage, err := call(New(fake.New(fake.Config{Seed: 1, FailureRate: 1}), set(t)))
+			var f *Failure
+			if !errors.As(err, &f) || f.Class != ClassProviderError || len(usage.Calls) != 1 || usage.Calls[0].Outcome != llm.OutcomeError {
+				t.Fatalf("got %+v, usage %+v", err, usage)
+			}
+		})
 	}
 }

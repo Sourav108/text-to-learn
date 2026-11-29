@@ -26,7 +26,7 @@ const readJson = (p) => JSON.parse(readFileSync(p, "utf8"));
 
 const ajv = new Ajv2020({ strict: true, strictTypes: false, strictRequired: false, allErrors: true });
 addFormats(ajv);
-for (const p of ["llm", "events", "http"].flatMap((d) => walk(join(root, d)))) {
+for (const p of ["llm", "events"].flatMap((d) => walk(join(root, d)))) {
   if (p.endsWith(".schema.json")) ajv.addSchema(readJson(p));
 }
 const validate = ajv.getSchema(readJson(join(root, schemaRel)).$id);
