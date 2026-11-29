@@ -8,6 +8,8 @@ import io.github.sourav108.texttolearn.event.Topics;
 import io.github.sourav108.texttolearn.generation.GenerationProperties;
 import io.github.sourav108.texttolearn.job.JobRepository;
 import io.github.sourav108.texttolearn.outbox.OutboxRepository;
+import io.github.sourav108.texttolearn.sse.JobEvent;
+import io.github.sourav108.texttolearn.sse.JobEventBus;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,18 +41,21 @@ public class CourseOutlinedService {
   private final OutboxRepository outbox;
   private final EventFactory events;
   private final GenerationProperties generation;
+  private final JobEventBus bus;
 
   public CourseOutlinedService(
       JobRepository jobs,
       CourseRepository courses,
       OutboxRepository outbox,
       EventFactory events,
-      GenerationProperties generation) {
+      GenerationProperties generation,
+      JobEventBus bus) {
     this.jobs = jobs;
     this.courses = courses;
     this.outbox = outbox;
     this.events = events;
     this.generation = generation;
+    this.bus = bus;
   }
 
   /** Outcome, for logs and tests. */
@@ -88,6 +93,7 @@ public class CourseOutlinedService {
       return Result.IGNORED;
     }
 
+    bus.publishAfterCommit(new JobEvent.StatusChanged(jobId));
     OutlinedCourse saved = courses.saveOutline(courseId, outline);
     for (QueuedLesson lesson : saved.lessons()) {
       EventFactory.Envelope env = events.envelope(Topics.LESSON_REQUESTED, jobId, courseId, 1);
@@ -117,6 +123,7 @@ public class CourseOutlinedService {
       return Result.IGNORED;
     }
     courses.markFailed(courseId);
+    bus.publishAfterCommit(new JobEvent.StatusChanged(jobId));
     log.warn("outline failed job={} course={}: {}", jobId, courseId, reason);
     return Result.FAILED;
   }

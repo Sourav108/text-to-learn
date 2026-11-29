@@ -1,6 +1,5 @@
 package io.github.sourav108.texttolearn.outbox;
 
-import io.github.sourav108.texttolearn.pipeline.PipelineProperties;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -11,14 +10,12 @@ import java.util.concurrent.TimeoutException;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Component;
 
 /** Publishes with the idempotent producer (acks=all), all messages of a batch in flight at once. */
 @Component
-@ConditionalOnProperty(name = PipelineProperties.MODE, havingValue = "async")
 public class KafkaOutboxPublisher implements OutboxPublisher {
 
   private static final Logger log = LoggerFactory.getLogger(KafkaOutboxPublisher.class);

@@ -45,33 +45,25 @@ public class JobRepository {
         .single();
   }
 
-  /** QUEUED → GENERATING. */
-  public boolean start(UUID jobId) {
-    return jdbc.sql(
-                """
-                UPDATE jobs SET status = 'GENERATING', started_at = now()
-                WHERE id = :id AND status = 'QUEUED'
-                """)
-            .param("id", jobId)
-            .update()
-        == 1;
-  }
-
   /**
    * QUEUED → OUTLINING for jobs whose {@code course.requested} the relay just published. Jobs that
    * have already moved on are left alone.
+   *
+   * @return the jobs that changed
    */
-  public int markOutlining(List<UUID> jobIds) {
+  public List<UUID> markOutlining(List<UUID> jobIds) {
     if (jobIds.isEmpty()) {
-      return 0;
+      return List.of();
     }
     return jdbc.sql(
             """
             UPDATE jobs SET status = 'OUTLINING', started_at = COALESCE(started_at, now())
             WHERE id IN (:ids) AND status = 'QUEUED'
+            RETURNING id
             """)
         .param("ids", jobIds)
-        .update();
+        .query(UUID.class)
+        .list();
   }
 
   /**
@@ -119,46 +111,80 @@ public class JobRepository {
     return error.length() <= MAX_ERROR_LENGTH ? error : error.substring(0, MAX_ERROR_LENGTH);
   }
 
-  /** GENERATING → COMPLETED, with every lesson done. */
-  public boolean complete(UUID jobId, int lessons) {
+  /** A job's lesson counters after a lesson result was counted. */
+  public record Progress(int totalLessons, int doneLessons, int failedLessons) {
+    public boolean allIn() {
+      return doneLessons + failedLessons >= totalLessons;
+    }
+  }
+
+  /**
+   * Counts one lesson result (succeeded or failed) for a GENERATING job of this course. Call only
+   * when the lesson's own conditional update changed a row, in the same transaction, so each lesson
+   * is counted once. Concurrent callers serialise on the job row.
+   *
+   * @return the counters after this result, or empty if the job is not GENERATING
+   */
+  public Optional<Progress> countLessonResult(UUID jobId, UUID courseId, boolean succeeded) {
+    return jdbc.sql(
+            """
+            UPDATE jobs SET done_lessons = done_lessons + :done,
+                            failed_lessons = failed_lessons + :failed
+            WHERE id = :id AND course_id = :course AND kind = 'COURSE' AND status = 'GENERATING'
+            RETURNING total_lessons, done_lessons, failed_lessons
+            """)
+        .param("id", jobId)
+        .param("course", courseId)
+        .param("done", succeeded ? 1 : 0)
+        .param("failed", succeeded ? 0 : 1)
+        .query(Progress.class)
+        .optional();
+  }
+
+  /**
+   * GENERATING → {@code status} (COMPLETED, PARTIAL or FAILED) once every lesson result is in.
+   *
+   * @return false if the job already finished or still has lessons outstanding
+   */
+  public boolean finish(UUID jobId, String status, String error) {
     return jdbc.sql(
                 """
-                UPDATE jobs SET status = 'COMPLETED', total_lessons = :n, done_lessons = :n,
-                                finished_at = now()
+                UPDATE jobs SET status = :status, error = :error, finished_at = now()
                 WHERE id = :id AND status = 'GENERATING'
+                  AND done_lessons + failed_lessons >= total_lessons
                 """)
             .param("id", jobId)
-            .param("n", lessons)
+            .param("status", status)
+            .param("error", error == null ? null : truncate(error))
             .update()
         == 1;
   }
 
-  /** QUEUED, OUTLINING or GENERATING → FAILED. */
-  public boolean fail(UUID jobId, String error) {
-    String message = truncate(error);
-    return jdbc.sql(
-                """
-                UPDATE jobs SET status = 'FAILED', error = :error, finished_at = now()
-                WHERE id = :id AND status IN ('QUEUED', 'OUTLINING', 'GENERATING')
-                """)
-            .param("id", jobId)
-            .param("error", message)
-            .update()
-        == 1;
+  private static final String SELECT_VIEW =
+      """
+      SELECT j.id, j.kind, j.status, j.course_id, j.total_lessons, j.done_lessons,
+             j.failed_lessons, j.error, j.created_at, j.started_at, j.finished_at
+      FROM jobs j
+      """;
+
+  /** The job, without an access check. */
+  public Optional<JobView> find(UUID jobId) {
+    return jdbc.sql(SELECT_VIEW + "WHERE j.id = :id")
+        .param("id", jobId)
+        .query(JobView.class)
+        .optional();
   }
 
   /** The job if the user requested it or is enrolled in its course. */
   public Optional<JobView> findVisible(UUID jobId, UUID userId) {
     return jdbc.sql(
-            """
-            SELECT j.id, j.kind, j.status, j.course_id, j.total_lessons, j.done_lessons,
-                   j.failed_lessons, j.error, j.created_at, j.started_at, j.finished_at
-            FROM jobs j
-            WHERE j.id = :id
-              AND (j.requested_by = :user
-                   OR EXISTS (SELECT 1 FROM enrollments e
-                              WHERE e.course_id = j.course_id AND e.user_id = :user))
-            """)
+            SELECT_VIEW
+                + """
+                WHERE j.id = :id
+                  AND (j.requested_by = :user
+                       OR EXISTS (SELECT 1 FROM enrollments e
+                                  WHERE e.course_id = j.course_id AND e.user_id = :user))
+                """)
         .param("id", jobId)
         .param("user", userId)
         .query(JobView.class)

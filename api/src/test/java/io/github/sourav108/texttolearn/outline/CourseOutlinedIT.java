@@ -5,8 +5,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.sourav108.texttolearn.event.EventSchemas;
 import io.github.sourav108.texttolearn.event.Topics;
 import io.github.sourav108.texttolearn.support.Api;
-import io.github.sourav108.texttolearn.support.AsyncIntegrationTest;
 import io.github.sourav108.texttolearn.support.Await;
+import io.github.sourav108.texttolearn.support.IntegrationTest;
 import io.github.sourav108.texttolearn.support.KafkaTestClient;
 import io.github.sourav108.texttolearn.support.TestJwts;
 import java.io.IOException;
@@ -30,7 +30,7 @@ import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 /** The API's side of the outline step; the test plays the worker by producing course.outlined. */
-@AsyncIntegrationTest
+@IntegrationTest
 class CourseOutlinedIT {
 
   private static final Duration TIMEOUT = Duration.ofSeconds(20);

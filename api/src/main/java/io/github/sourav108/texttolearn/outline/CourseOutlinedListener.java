@@ -2,9 +2,7 @@ package io.github.sourav108.texttolearn.outline;
 
 import io.github.sourav108.texttolearn.event.EventReader;
 import io.github.sourav108.texttolearn.event.Topics;
-import io.github.sourav108.texttolearn.pipeline.PipelineProperties;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
@@ -15,7 +13,6 @@ import org.springframework.stereotype.Component;
  * course.outlined.dlq}, other errors are retried first.
  */
 @Component
-@ConditionalOnProperty(name = PipelineProperties.MODE, havingValue = "async")
 public class CourseOutlinedListener {
 
   private final EventReader reader;

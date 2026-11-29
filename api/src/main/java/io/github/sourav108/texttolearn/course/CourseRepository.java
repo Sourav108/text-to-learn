@@ -1,7 +1,6 @@
 package io.github.sourav108.texttolearn.course;
 
 import io.github.sourav108.texttolearn.common.UuidV7;
-import io.github.sourav108.texttolearn.generation.GeneratedCourse;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -18,9 +17,6 @@ import tools.jackson.databind.json.JsonMapper;
 /** Shared courses with their modules and lessons. */
 @Repository
 public class CourseRepository {
-
-  /** Content schema version of lesson JSON produced from contracts/llm/lesson-content. */
-  public static final int CONTENT_SCHEMA_VERSION = 1;
 
   private static final TypeReference<List<String>> STRING_LIST = new TypeReference<>() {};
 
@@ -83,60 +79,6 @@ public class CourseRepository {
             .param("id", courseId)
             .update()
         == 1;
-  }
-
-  /** Stores the generated outline and lessons and marks the course READY. */
-  public void saveGenerated(UUID courseId, GeneratedCourse course) {
-    jdbc.sql("DELETE FROM modules WHERE course_id = :id").param("id", courseId).update();
-    int modulePosition = 0;
-    for (GeneratedCourse.Module module : course.modules()) {
-      UUID moduleId = UuidV7.next();
-      jdbc.sql(
-              """
-              INSERT INTO modules (id, course_id, position, title, objectives, video_query)
-              VALUES (:id, :course, :position, :title, CAST(:objectives AS jsonb), :videoQuery)
-              """)
-          .param("id", moduleId)
-          .param("course", courseId)
-          .param("position", ++modulePosition)
-          .param("title", module.title())
-          .param("objectives", json.writeValueAsString(module.objectives()))
-          .param("videoQuery", module.videoQuery())
-          .update();
-      int lessonPosition = 0;
-      for (GeneratedCourse.Lesson lesson : module.lessons()) {
-        jdbc.sql(
-                """
-                INSERT INTO lessons (id, module_id, course_id, position, title, status,
-                                     content, content_schema_version)
-                VALUES (:id, :module, :course, :position, :title, 'SUCCEEDED',
-                        CAST(:content AS jsonb), :csv)
-                """)
-            .param("id", UuidV7.next())
-            .param("module", moduleId)
-            .param("course", courseId)
-            .param("position", ++lessonPosition)
-            .param("title", lesson.title())
-            .param("content", json.writeValueAsString(lesson.content()))
-            .param("csv", CONTENT_SCHEMA_VERSION)
-            .update();
-      }
-    }
-    int updated =
-        jdbc.sql(
-                """
-                UPDATE courses
-                SET title = :title, description = :description, status = 'READY',
-                    updated_at = now()
-                WHERE id = :id AND status = 'GENERATING'
-                """)
-            .param("id", courseId)
-            .param("title", course.title())
-            .param("description", course.description())
-            .update();
-    if (updated != 1) {
-      throw new IllegalStateException("course " + courseId + " is no longer GENERATING");
-    }
   }
 
   /** A lesson created from an outline, with what its {@code lesson.requested} needs. */
@@ -229,12 +171,21 @@ public class CourseRepository {
   }
 
   public void markFailed(UUID courseId) {
+    finish(courseId, "FAILED");
+  }
+
+  /**
+   * GENERATING → {@code status} (READY, PARTIAL or FAILED) when its job finishes. A course that
+   * already left GENERATING is left alone.
+   */
+  public void finish(UUID courseId, String status) {
     jdbc.sql(
             """
-            UPDATE courses SET status = 'FAILED', updated_at = now()
+            UPDATE courses SET status = :status, updated_at = now()
             WHERE id = :id AND status = 'GENERATING'
             """)
         .param("id", courseId)
+        .param("status", status)
         .update();
   }
 

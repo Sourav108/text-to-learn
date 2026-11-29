@@ -7,9 +7,17 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import tools.jackson.databind.json.JsonMapper;
 
-/** Read access to lessons. */
+/**
+ * Lessons. Result transitions are conditional UPDATEs (QUEUED at the expected revision); false
+ * means the result was a duplicate or stale and changed nothing.
+ */
 @Repository
 public class LessonRepository {
+
+  /** Version of contracts/llm/lesson-content that this API stores and serves. */
+  public static final int CONTENT_SCHEMA_VERSION = 1;
+
+  private static final int MAX_ERROR_LENGTH = 500;
 
   private final JdbcClient jdbc;
   private final JsonMapper json;
@@ -17,6 +25,53 @@ public class LessonRepository {
   public LessonRepository(JdbcClient jdbc, JsonMapper json) {
     this.jdbc = jdbc;
     this.json = json;
+  }
+
+  /**
+   * QUEUED → SUCCEEDED with its content, if the lesson belongs to {@code courseId} and is still at
+   * {@code revision}.
+   *
+   * @return false for a duplicate or stale result
+   */
+  public boolean markSucceeded(
+      UUID lessonId, UUID courseId, int revision, String contentJson, int contentSchemaVersion) {
+    return jdbc.sql(
+                """
+                UPDATE lessons
+                SET status = 'SUCCEEDED', content = CAST(:content AS jsonb),
+                    content_schema_version = :csv, last_error = NULL, updated_at = now()
+                WHERE id = :id AND course_id = :course AND revision = :revision
+                  AND status = 'QUEUED'
+                """)
+            .param("id", lessonId)
+            .param("course", courseId)
+            .param("revision", revision)
+            .param("content", contentJson)
+            .param("csv", contentSchemaVersion)
+            .update()
+        == 1;
+  }
+
+  /**
+   * QUEUED → FAILED with the worker's error, under the same conditions as {@link #markSucceeded}.
+   *
+   * @return false for a duplicate or stale result
+   */
+  public boolean markFailed(UUID lessonId, UUID courseId, int revision, String error) {
+    String message =
+        error.length() <= MAX_ERROR_LENGTH ? error : error.substring(0, MAX_ERROR_LENGTH);
+    return jdbc.sql(
+                """
+                UPDATE lessons SET status = 'FAILED', last_error = :error, updated_at = now()
+                WHERE id = :id AND course_id = :course AND revision = :revision
+                  AND status = 'QUEUED'
+                """)
+            .param("id", lessonId)
+            .param("course", courseId)
+            .param("revision", revision)
+            .param("error", message)
+            .update()
+        == 1;
   }
 
   /** The lesson if the user is enrolled in its course; empty otherwise (no existence leak). */

@@ -3,11 +3,11 @@ package io.github.sourav108.texttolearn.course;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.sourav108.texttolearn.support.Api;
-import io.github.sourav108.texttolearn.support.ControllableGenerator;
+import io.github.sourav108.texttolearn.support.Await;
+import io.github.sourav108.texttolearn.support.FakeWorker;
 import io.github.sourav108.texttolearn.support.IntegrationTest;
 import io.github.sourav108.texttolearn.support.TestJwts;
 import java.net.http.HttpResponse;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -17,7 +17,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -26,6 +25,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
+/** POST /courses and the course it creates, with the fake worker answering Kafka. */
 @IntegrationTest
 class CourseApiIT {
 
@@ -34,7 +34,7 @@ class CourseApiIT {
 
   @Autowired private JsonMapper json;
   @Autowired private JdbcClient jdbc;
-  @Autowired private ControllableGenerator generator;
+  @Autowired private FakeWorker worker;
 
   private Api api;
   private String alice;
@@ -51,11 +51,7 @@ class CourseApiIT {
     bob = TestJwts.valid("auth0|bob-" + UUID.randomUUID());
     carol = TestJwts.valid("auth0|carol-" + UUID.randomUUID());
     topic = "Kafka consumer groups " + UUID.randomUUID();
-  }
-
-  @AfterEach
-  void resetGenerator() {
-    generator.setDelay(Duration.ZERO);
+    worker.serve(norm(topic));
   }
 
   private static String key() {
@@ -66,8 +62,16 @@ class CourseApiIT {
     return TopicNormalizer.normalize(t).norm();
   }
 
+  /** Polls GET /jobs/{id} until the job has {@code status}; returns the job. */
+  private JsonNode awaitJob(String jobId, String token, String status) {
+    Await.until(
+        "job " + jobId + " " + status,
+        () -> status.equals(api.body(api.get("/jobs/" + jobId, token)).get("status").asString()));
+    return api.body(api.get("/jobs/" + jobId, token));
+  }
+
   @Test
-  void createsACourseSynchronouslyAndServesIt() {
+  void createsACourseThroughTheWorkersAndServesIt() {
     HttpResponse<String> response = api.postCourse(alice, key(), topic);
 
     assertThat(response.statusCode()).isEqualTo(202);
@@ -79,8 +83,9 @@ class CourseApiIT {
     assertThat(api.body(api.get("/courses/" + courseId, alice)).get("currentJobId").asString())
         .isEqualTo(jobId);
 
-    JsonNode job = api.body(api.get("/jobs/" + jobId, alice));
-    assertThat(job.get("status").asString()).isEqualTo("COMPLETED");
+    JsonNode job = awaitJob(jobId, alice, "COMPLETED");
+    assertThat(job.get("error").isNull()).isTrue();
+    assertThat(job.get("failedLessons").asInt()).isZero();
     assertThat(job.get("kind").asString()).isEqualTo("COURSE");
     assertThat(job.get("courseId").asString()).isEqualTo(courseId);
     assertThat(job.get("totalLessons").asInt()).isEqualTo(9);
@@ -126,7 +131,8 @@ class CourseApiIT {
 
     assertThat(second.statusCode()).isEqualTo(202);
     assertThat(api.body(second)).isEqualTo(first);
-    assertThat(generator.callsFor(norm(topic))).isEqualTo(1);
+    awaitJob(first.get("jobId").asString(), alice, "COMPLETED");
+    assertThat(worker.outlineCalls(norm(topic))).isEqualTo(1);
     assertThat(countJobs(first.get("courseId").asString())).isEqualTo(1);
   }
 
@@ -179,7 +185,8 @@ class CourseApiIT {
     assertThat(b.get("deduplicated").asBoolean()).isTrue();
     assertThat(b.get("courseId")).isEqualTo(a.get("courseId"));
     assertThat(b.get("jobId")).isEqualTo(a.get("jobId"));
-    assertThat(generator.callsFor(norm(topic))).isEqualTo(1);
+    awaitJob(b.get("jobId").asString(), bob, "COMPLETED");
+    assertThat(worker.outlineCalls(norm(topic))).isEqualTo(1);
 
     String courseId = b.get("courseId").asString();
     assertThat(api.get("/courses/" + courseId, bob).statusCode()).isEqualTo(200);
@@ -210,13 +217,12 @@ class CourseApiIT {
 
   @Test
   void aFailedGenerationIsRecordedAndTheNextRequestRetriesIt() {
-    generator.failNextFor(norm(topic));
+    worker.failNextOutline(norm(topic));
 
     JsonNode failed = api.body(api.postCourse(alice, key(), topic));
     String courseId = failed.get("courseId").asString();
-    JsonNode failedJob = api.body(api.get("/jobs/" + failed.get("jobId").asString(), alice));
-    assertThat(failedJob.get("status").asString()).isEqualTo("FAILED");
-    assertThat(failedJob.get("error").asString()).isEqualTo("injected failure");
+    JsonNode failedJob = awaitJob(failed.get("jobId").asString(), alice, "FAILED");
+    assertThat(failedJob.get("error").asString()).isEqualTo("PROVIDER_ERROR: injected failure");
     JsonNode failedCourse = api.body(api.get("/courses/" + courseId, alice));
     assertThat(failedCourse.get("status").asString()).isEqualTo("FAILED");
     assertThat(failedCourse.get("modules")).isEmpty();
@@ -226,42 +232,29 @@ class CourseApiIT {
     assertThat(retry.get("deduplicated").asBoolean()).isFalse();
     assertThat(retry.get("courseId").asString()).isEqualTo(courseId);
     assertThat(retry.get("jobId")).isNotEqualTo(failed.get("jobId"));
-    assertThat(
-            api.body(api.get("/jobs/" + retry.get("jobId").asString(), bob))
-                .get("status")
-                .asString())
-        .isEqualTo("COMPLETED");
+    awaitJob(retry.get("jobId").asString(), bob, "COMPLETED");
     assertThat(api.body(api.get("/courses/" + courseId, alice)).get("status").asString())
         .isEqualTo("READY");
-    assertThat(generator.callsFor(norm(topic))).isEqualTo(2);
+    assertThat(worker.outlineCalls(norm(topic))).isEqualTo(2);
   }
 
   @Test
-  void retryingAFailedCourseRepointsEveryEnrolleeAtTheNewJob() throws Exception {
-    // Alice's generation will fail after 800 ms; Carol joins while it is still running.
-    generator.failNextFor(norm(topic));
-    generator.setDelay(Duration.ofMillis(800));
-    JsonNode aliceResult;
-    JsonNode carolResult;
-    UUID courseId;
-    try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
-      Future<HttpResponse<String>> aliceCall =
-          pool.submit(() -> api.postCourse(alice, key(), topic));
-      courseId = awaitCourseFor(norm(topic));
-      carolResult = api.body(api.postCourse(carol, key(), topic));
-      aliceResult = api.body(aliceCall.get());
-    }
-    generator.setDelay(Duration.ZERO);
+  void retryingAFailedCourseRepointsEveryEnrolleeAtTheNewJob() {
+    // Alice's generation will fail; Carol joins while it is still in flight.
+    worker.failNextOutline(norm(topic));
+    JsonNode aliceResult = api.body(api.postCourse(alice, key(), topic));
+    JsonNode carolResult = api.body(api.postCourse(carol, key(), topic));
+    UUID courseId = UUID.fromString(aliceResult.get("courseId").asString());
     String failedJob = aliceResult.get("jobId").asString();
     assertThat(carolResult.get("deduplicated").asBoolean()).isTrue();
     assertThat(carolResult.get("jobId").asString()).isEqualTo(failedJob);
-    assertThat(api.body(api.get("/jobs/" + failedJob, carol)).get("status").asString())
-        .isEqualTo("FAILED");
+    awaitJob(failedJob, carol, "FAILED");
 
     // Bob's request retries the FAILED course with a new job.
     JsonNode retry = api.body(api.postCourse(bob, key(), topic));
     String newJob = retry.get("jobId").asString();
     assertThat(newJob).isNotEqualTo(failedJob);
+    awaitJob(newJob, bob, "COMPLETED");
 
     for (String token : List.of(alice, bob, carol)) {
       JsonNode course = api.body(api.get("/courses/" + courseId, token));
@@ -279,24 +272,8 @@ class CourseApiIT {
     assertThat(enrollmentFlags(courseId.toString())).containsExactlyInAnyOrder(false, true, false);
   }
 
-  private UUID awaitCourseFor(String topicNorm) throws InterruptedException {
-    for (int i = 0; i < 250; i++) {
-      List<UUID> ids =
-          jdbc.sql("SELECT id FROM courses WHERE topic_norm = :norm")
-              .param("norm", topicNorm)
-              .query(UUID.class)
-              .list();
-      if (!ids.isEmpty()) {
-        return ids.getFirst();
-      }
-      Thread.sleep(20);
-    }
-    throw new AssertionError("course for " + topicNorm + " was never created");
-  }
-
   @Test
   void concurrentRequestsForOneTopicGenerateExactlyOnce() throws Exception {
-    generator.setDelay(Duration.ofMillis(300));
     int users = 8;
     List<String> tokens = new ArrayList<>();
     for (int i = 0; i < users; i++) {
@@ -318,15 +295,23 @@ class CourseApiIT {
     }
     assertThat(courseIds).hasSize(1);
     assertThat(started).isEqualTo(1);
-    assertThat(generator.callsFor(norm(topic))).isEqualTo(1);
     String courseId = courseIds.iterator().next();
+    Await.until(
+        "course READY",
+        () ->
+            "READY"
+                .equals(
+                    jdbc.sql("SELECT status FROM courses WHERE id = :id")
+                        .param("id", UUID.fromString(courseId))
+                        .query(String.class)
+                        .single()));
+    assertThat(worker.outlineCalls(norm(topic))).isEqualTo(1);
     assertThat(countJobs(courseId)).isEqualTo(1);
     assertThat(enrollmentFlags(courseId)).hasSize(users);
   }
 
   @Test
   void concurrentReplaysOfOneKeyCreateOneJob() throws Exception {
-    generator.setDelay(Duration.ofMillis(200));
     String key = key();
 
     List<HttpResponse<String>> responses =
