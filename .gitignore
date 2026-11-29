@@ -1,0 +1,26 @@
+# OS / editors
+.DS_Store
+.idea/
+*.iml
+.vscode/
+*.swp
+
+# Java / Gradle
+.gradle/
+build/
+out/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Go
+worker/bin/
+*.test
+coverage.out
+
+# Node
+node_modules/
+
+# Secrets and local overrides
+.env
+.env.*
+!.env.example
+deploy/compose/docker-compose.override.yml
