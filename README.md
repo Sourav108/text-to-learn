@@ -2,13 +2,16 @@
 
 A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgres and Redis. The design, decisions and milestones are in [`PLAN.md`](PLAN.md).
 
-**Status: Milestone 0 (skeleton).** The services start and report health. There is no business logic yet.
+**Status: Milestone 1, part A.**
+- The API stores courses in Postgres, validates Auth0 JWTs, and serves `POST /courses`, `GET /courses/{id}` and `GET /jobs/{id}`.
+- Generation is synchronous and uses a **stub generator**; the Go worker's LLM code comes in part B.
+- No Kafka yet.
 
 ## Repository layout
 
 | Path | What it is |
 |---|---|
-| `api/` | Spring Boot 4.2 service (Java 21, Gradle). Exposes `/actuator/health` only. |
+| `api/` | Spring Boot 4.2 service (Java 21, Gradle): Flyway schema, Auth0 resource server, course and job endpoints. |
 | `worker/` | Go 1.27 service. Exposes `/healthz` only. |
 | `contracts/` | JSON Schemas for LLM output and Kafka events, with fixtures. See [`contracts/README.md`](contracts/README.md). |
 | `deploy/compose/` | Local stack: Postgres 16, Kafka 4.3 (KRaft, single broker), Redis 7. |
@@ -43,12 +46,27 @@ docker compose -f deploy/compose/docker-compose.yml up -d --wait
 
 ### 2. Run the API
 
+The API needs Postgres from step 1 (Flyway migrates it on startup) and two Auth0 settings:
+
 ```sh
 cd api
+export AUTH0_ISSUER_URI=https://<tenant>.auth0.com/   # trailing slash
+export AUTH0_AUDIENCE=<your Auth0 API identifier>
 ./gradlew bootRun                    # http://localhost:8080/actuator/health
-./gradlew check                      # formatting lint (Spotless) + tests
+./gradlew check                      # formatting lint (Spotless) + tests (needs Docker)
 ./gradlew spotlessApply              # fix formatting
 ```
+
+Tests start their own Postgres with **Testcontainers**, so Docker must be running. They sign JWTs with a locally generated key (the `test` profile), so no Auth0 account is needed.
+
+| Endpoint | Auth | What it does |
+|---|---|---|
+| `POST /courses` | Bearer, header `Idempotency-Key` | Body `{"topic": "..."}`. Returns `202 {jobId, courseId, deduplicated}`. Equivalent topics share one course. |
+| `GET /courses/{id}` | Bearer, enrolled users | Course structure and lesson summaries |
+| `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts |
+| `GET /actuator/health/{liveness,readiness}` | none | Probes; readiness includes Postgres |
+
+Errors are RFC 9457 problem details (`application/problem+json`).
 
 ### 3. Run the worker
 
@@ -69,7 +87,7 @@ npm run validate
 
 ### Run everything in containers
 
-The `apps` profile builds and starts the API and the worker alongside the infrastructure:
+The `apps` profile builds and starts the API and the worker alongside the infrastructure. Without `AUTH0_*` set in your shell, the API starts with placeholder values: probes work, and authenticated calls return 401.
 
 ```sh
 docker compose -f deploy/compose/docker-compose.yml --profile apps up -d --build --wait
@@ -87,9 +105,9 @@ docker compose -f deploy/compose/docker-compose.yml --profile apps down -v    # 
 ## Without local toolchains
 
 ```sh
-# API: lint + tests on JDK 21
+# API: build without tests (the tests need Docker for Testcontainers)
 docker run --rm -v "$PWD/api":/src -v ttl-gradle-cache:/root/.gradle -w /src \
-  eclipse-temurin:21-jdk-noble ./gradlew --no-daemon check
+  eclipse-temurin:21-jdk-noble ./gradlew --no-daemon spotlessCheck assemble
 
 # Worker: tests and lint
 docker run --rm -v "$PWD/worker":/src -w /src golang:1.27.4 go test -race ./...
