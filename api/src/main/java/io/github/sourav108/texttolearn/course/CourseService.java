@@ -159,7 +159,7 @@ public class CourseService {
     }
   }
 
-  /** Last line of defence; the worker validates content against the contracts in part B. */
+  /** Last line of defence; the worker validates content against the full contracts. */
   private void checkShape(GeneratedCourse course) {
     if (!generation.modules().contains(course.modules().size())) {
       throw new GenerationException("module count " + course.modules().size() + " out of range");

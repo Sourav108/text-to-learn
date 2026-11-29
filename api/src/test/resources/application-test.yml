@@ -3,3 +3,6 @@ ttl:
   auth:
     issuer: https://test-issuer.text-to-learn.test/
     audience: https://api.text-to-learn.test
+  generator:
+    # Tests wrap the stub in support/ControllableGenerator; WorkerCourseGeneratorTest covers the client.
+    mode: stub

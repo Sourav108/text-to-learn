@@ -10,11 +10,11 @@ import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Deterministic, offline generator: the minimum course size with placeholder text that satisfies
- * the contracts/llm schemas. Stands in for the Go worker until Milestone 1 part B; selected with
- * {@code ttl.generator.mode=stub} (the default).
+ * the contracts/llm schemas. An offline stand-in for the Go worker, used by tests; selected with
+ * {@code ttl.generator.mode=stub}.
  */
 @Component
-@ConditionalOnProperty(name = "ttl.generator.mode", havingValue = "stub", matchIfMissing = true)
+@ConditionalOnProperty(name = "ttl.generator.mode", havingValue = "stub")
 public class StubCourseGenerator implements CourseGenerator {
 
   private static final int MAX_TOPIC_IN_TITLE = 60;

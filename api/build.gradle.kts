@@ -33,7 +33,7 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.springframework.boot:spring-boot-testcontainers")
     testImplementation("org.testcontainers:testcontainers-postgresql")
-    // Validates the stub generator's output against contracts/llm (test-only).
+    // Validates the stub output and the worker client requests against contracts/ (test-only).
     testImplementation("com.networknt:json-schema-validator:3.0.9")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
@@ -48,6 +48,9 @@ tasks.test {
     systemProperty("contracts.dir", rootProject.projectDir.resolve("../contracts").canonicalPath)
     inputs.dir("../contracts/llm")
     inputs.dir("../contracts/examples/llm")
+    inputs.dir("../contracts/http")
+    inputs.dir("../contracts/events")
+    inputs.dir("../contracts/examples/http")
 }
 
 spotless {
