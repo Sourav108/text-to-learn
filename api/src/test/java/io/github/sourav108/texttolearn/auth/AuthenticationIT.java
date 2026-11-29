@@ -12,6 +12,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import tools.jackson.databind.json.JsonMapper;
 
 @IntegrationTest
@@ -21,6 +22,7 @@ class AuthenticationIT {
   private int port;
 
   @Autowired private JsonMapper json;
+  @Autowired private JdbcClient jdbc;
 
   private Api api;
   private final String path = "/courses/" + UUID.randomUUID();
@@ -52,9 +54,18 @@ class AuthenticationIT {
   }
 
   @Test
-  void validTokenIsAccepted() {
-    // Authenticated, and no handler exists for the path yet.
-    assertThat(api.get(path, TestJwts.valid("auth0|" + UUID.randomUUID())).statusCode())
-        .isEqualTo(404);
+  void validTokenIsAcceptedAndCreatesTheUserOnce() {
+    String sub = "auth0|" + UUID.randomUUID();
+    String token = TestJwts.valid(sub);
+
+    assertThat(api.get(path, token).statusCode()).isEqualTo(404); // authenticated, no such course
+    assertThat(api.get(path, token).statusCode()).isEqualTo(404);
+
+    Integer users =
+        jdbc.sql("SELECT count(*) FROM users WHERE auth0_sub = :sub")
+            .param("sub", sub)
+            .query(Integer.class)
+            .single();
+    assertThat(users).isEqualTo(1);
   }
 }
