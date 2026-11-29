@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://text-to-learn.example/contracts/events/course.outlined.schema.json",
+  "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/events/course.outlined.schema.json",
   "title": "course.outlined",
   "description": "Worker -> API. Key: courseId. Result of the outline step. `outline` is required when status is OK, `error` when FAILED.",
   "allOf": [{ "$ref": "envelope.schema.json" }],

@@ -1,0 +1,5 @@
+# Test profile: tokens are signed locally by support/TestJwts, so tests need no Auth0 account.
+ttl:
+  auth:
+    issuer: https://test-issuer.text-to-learn.test/
+    audience: https://api.text-to-learn.test

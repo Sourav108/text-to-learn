@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://text-to-learn.example/contracts/events/envelope.schema.json",
+  "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/events/envelope.schema.json",
   "title": "Event envelope",
   "description": "Fields every Kafka event carries. Each event schema narrows `type` and defines `payload`. traceparent travels in Kafka headers, not here.",
   "type": "object",

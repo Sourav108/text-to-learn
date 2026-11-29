@@ -6,10 +6,39 @@ spring:
       enabled: true
   main:
     banner-mode: off
+  datasource:
+    # Local defaults match deploy/compose; override with SPRING_DATASOURCE_* in other environments.
+    url: jdbc:postgresql://localhost:5432/texttolearn
+    username: texttolearn
+    password: texttolearn
+  mvc:
+    problemdetails:
+      enabled: true
 
 server:
   port: ${PORT:8080}
   shutdown: graceful
+
+ttl:
+  auth:
+    # Required, no defaults: startup fails if they are missing.
+    # Auth0: issuer is https://<tenant>.auth0.com/ (trailing slash), audience is the API identifier.
+    issuer: ${AUTH0_ISSUER_URI}
+    audience: ${AUTH0_AUDIENCE}
+  generation:
+    prompt-version: 1
+    modules:
+      min: 3
+      max: 6
+    lessons-per-module:
+      min: 3
+      max: 5
+  idempotency:
+    ttl: PT24H               # a key can be replayed (or must not be reused) for 24 hours
+    cleanup-interval: PT1H   # ISO-8601: also read by @Scheduled
+    cleanup-batch-size: 1000
+  generator:
+    mode: stub   # stub until the worker HTTP client lands (Milestone 1 part B)
 
 management:
   endpoints:
@@ -20,3 +49,8 @@ management:
     health:
       probes:
         enabled: true
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,db

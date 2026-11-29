@@ -19,7 +19,6 @@
         "min": 3,
         "max": 5
       }
-    },
-    "preferredProvider": "gemini"
+    }
   }
 }

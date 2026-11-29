@@ -6,7 +6,7 @@ plugins {
     id("com.diffplug.spotless") version "8.12.0"
 }
 
-group = "dev.texttolearn"
+group = "io.github.sourav108"
 version = "0.0.1-SNAPSHOT"
 
 java {
@@ -23,9 +23,18 @@ dependencies {
     implementation(platform(SpringBootPlugin.BOM_COORDINATES))
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
+    implementation("org.springframework.boot:spring-boot-starter-jdbc")
+    implementation("org.springframework.boot:spring-boot-starter-flyway")
+    implementation("org.springframework.boot:spring-boot-starter-security-oauth2-resource-server")
+    implementation("org.flywaydb:flyway-database-postgresql")
+    runtimeOnly("org.postgresql:postgresql")
 
     testImplementation(platform(SpringBootPlugin.BOM_COORDINATES))
     testImplementation("org.springframework.boot:spring-boot-starter-test")
+    testImplementation("org.springframework.boot:spring-boot-testcontainers")
+    testImplementation("org.testcontainers:testcontainers-postgresql")
+    // Validates the stub generator's output against contracts/llm (test-only).
+    testImplementation("com.networknt:json-schema-validator:3.0.9")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
@@ -35,6 +44,10 @@ tasks.withType<JavaCompile>().configureEach {
 
 tasks.test {
     useJUnitPlatform()
+    // Tests read the shared schemas straight from the repo; nothing is copied.
+    systemProperty("contracts.dir", rootProject.projectDir.resolve("../contracts").canonicalPath)
+    inputs.dir("../contracts/llm")
+    inputs.dir("../contracts/examples/llm")
 }
 
 spotless {

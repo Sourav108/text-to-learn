@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://text-to-learn.example/contracts/events/common.schema.json",
+  "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/events/common.schema.json",
   "title": "Shared definitions for event payloads",
   "description": "Definitions only; never a message on its own, so it has no fixtures.",
   "$defs": {

@@ -60,12 +60,19 @@ Providers accept only part of JSON Schema in structured-output mode. For example
 
 ## Core APIs
 
-- `POST /courses` (header `Idempotency-Key`) returns `202 { jobId, courseId, deduplicated }`. If a course with the same topic hash already exists (ready or still generating), the user is enrolled in it and no new generation starts.
-- `GET /jobs/{id}` returns job status as JSON. This is the polling fallback and is used by tests.
+- `POST /courses` returns `202 { jobId, courseId, deduplicated }` with `Location: /jobs/{jobId}`.
+  - **`Idempotency-Key` is required**: 1–255 visible ASCII characters, scoped per user, kept for 24 hours. Missing or malformed returns `400`.
+  - A replay with the same key and the exact same body returns the stored response. The same key with a different body returns `422`. After 24 hours the key can be reused.
+  - If a course with the same topic hash exists (ready or still generating), the user is enrolled in it and no new generation starts (`deduplicated: true`, `jobId` = that course's latest job).
+  - A FAILED course is retried instead (see [State Machines](#state-machines)).
+  - The response is `202` in every case, **including Milestone 1's synchronous mode**, where generation has already finished (or failed) by the time the response is sent. This keeps the contract stable for the async version in M2. Clients read the outcome from the job, never from the POST status.
+- `GET /jobs/{id}` returns job status as JSON. It is visible to the user who requested the job **and to every user enrolled in its course**, because deduplicated users are handed someone else's job ID. This is the polling fallback and is used by tests.
 - `GET /jobs/{id}/events` streams progress over SSE: a snapshot on connect, then deltas.
 - `POST /jobs/{id}/cancel` cancels a non-terminal job.
 - `GET /courses` lists the caller's enrolled courses.
-- `GET /courses/{id}` and `GET /lessons/{id}` serve content (enrollment required).
+- `GET /courses/{id}` (enrolled users only; others get `404`) returns the course **structure**: modules, lesson summaries (id, position, title, status) and `currentJobId`, the job this user should follow. It does **not** include lesson content: a full course could be about 600 KB.
+- `GET /lessons/{id}` (enrolled users only) serves one lesson's content.
+- Errors are RFC 9457 problem details (`application/problem+json`).
 - `POST /lessons/{id}/regenerate` (header `Idempotency-Key`) is async and returns `202 { jobId }`.
 - `GET /lessons/{id}/pdf` exports the lesson as a PDF, generated on the server.
 - `POST /admin/dlq/replay?jobId=` re-drives a job's DLQ records (admin only).
@@ -86,6 +93,8 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 
 - **The API is the only writer of state.** Workers read Kafka, call the LLM and publish results.
 - Every transition is a **conditional UPDATE** (`... WHERE id = ? AND status = 'QUEUED'`). If 0 rows change, the event was a duplicate and is ignored. Job counters (`done_lessons`, `failed_lessons`) are incremented in the same transaction, only when a row changed.
+- **Synchronous mode (M1):** the outline and lessons come from a single call, so jobs go QUEUED → GENERATING → COMPLETED/FAILED and `OUTLINING` is never visible. M2 introduces it with the separate outline step.
+- **Course status:** GENERATING → READY | PARTIAL | FAILED. **A FAILED course is not a dead end.** The unique dedupe key would otherwise send every later request for that topic to the failed course forever. The next `POST /courses` for the topic, under the course row lock (`SELECT ... FOR UPDATE`), resets it to GENERATING, creates a new COURSE job and **repoints every existing enrollment's `via_job_id` at the new job**, so no enrollee keeps following the superseded job (`currentJobId` in `GET /courses/{id}` moves with it). Deduplicated flags are not changed. Idempotency replays still return the response originally stored for that key.
 - **Outline step:** `course.requested` → worker generates the outline → `course.outlined` → the API inserts modules and lessons and fans out `lesson.requested` through the outbox, all in one transaction.
 - **Sweeper** (API, every 60s): lessons in `QUEUED` longer than 10 minutes are re-enqueued up to `max_attempts`, and after that marked `FAILED`. Jobs non-terminal for more than 30 minutes are finalised.
 - **Cancel:** sets `CANCELLED` and the Redis key `job:{id}:cancelled`. Workers skip tasks for cancelled jobs. A job with other users enrolled waiting on it is not cancelled: only that user's enrollment is removed.
@@ -94,7 +103,11 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 ## Reliability Design
 
 ### Idempotency
-- **HTTP:** a unique `(user_id, idempotency_key)` on `jobs`. The same key with the same body returns the original response. The same key with a different body returns `422`.
+- **HTTP: a dedicated `idempotency_keys` table**, primary key `(user_id, idempotency_key)`, storing a SHA-256 of the request body and the response (`job_id`, `course_id`, `deduplicated`).
+  - It cannot live on `jobs`: a deduplicated request creates no job, so there would be nowhere to store its key, and reusing that key with a different body could not be detected.
+  - The key is recorded **in the same transaction** that decides the outcome. A concurrent request with the same key blocks on the primary key, finds a live row, rolls back, and replays the winner's response.
+  - **Expiry: 24 hours** (`ttl.idempotency.ttl`). Lookups ignore older rows, so expiry is exact. Claiming a key upserts over an expired row (`ON CONFLICT ... DO UPDATE ... WHERE expired`).
+  - A `@Scheduled` cleanup deletes expired rows hourly, in batches of 1,000 and at most 100 batches per run. It is safe on several API replicas at once and uses an index on `created_at`.
 - **Job creation uses a transactional outbox:** the job, course or enrollment, and outbox rows are written in one transaction. A polling relay (`@Scheduled`, `SELECT ... FOR UPDATE SKIP LOCKED`, publish, set `published_at`) sends them to Kafka. Idempotent producers on both Java and Go. No Debezium (does not fit the memory budget).
 - **Course dedupe is enforced by a unique constraint** on `(topic_hash, prompt_version)`. `INSERT ... ON CONFLICT DO NOTHING` decides atomically whether a request starts a generation or joins an existing one. This also covers concurrent identical requests, with no separate in-flight lock.
 - **Consumers:** delivery is at-least-once. The API dedupes via conditional updates. Workers take `SET lesson:{id}:lock NX EX 300` in Redis before calling the LLM, so a redelivered message does not trigger a second call while the first is still running.
@@ -152,7 +165,21 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 
 Constraints use `text` + `CHECK`, not Postgres enums. IDs are UUIDv7, generated in the application.
 
-**Topic normalisation:** NFKC, lowercase, trim, collapse whitespace, strip punctuation. `topic_hash = sha256(topic_norm)`. Normalisation is lexical only: "Intro to Python" and "Python basics" are different courses.
+**Topic normalisation:**
+1. NFKC.
+2. Lowercase.
+3. Remove apostrophes ("Newton's" = "Newtons").
+4. Turn sentence punctuation (quotes, brackets, `! ? , ; :`) into spaces.
+5. Collapse whitespace, trim, and remove trailing dots.
+
+Symbols that change meaning are **kept**: `+ # . - / &`. **Stripping all punctuation would be wrong**: "C++", "C#" and "C" would all become "c", and ".NET" would become "net".
+
+Rules:
+- The topic must contain a letter or digit.
+- At most 200 characters (code points), checked before and after NFKC.
+- `topic_hash = sha256(topic_norm)`.
+
+Normalisation is lexical only: "Intro to Python" and "Python basics" are different courses.
 
 ```sql
 users        (id uuid PK, auth0_sub text UNIQUE NOT NULL, email text, created_at timestamptz NOT NULL)
@@ -164,10 +191,11 @@ courses      (id uuid PK,                                     -- shared across u
               title text, description text,
               status text CHECK (status IN ('GENERATING','READY','PARTIAL','FAILED')),
               created_by uuid FK users, created_at, updated_at,
-              UNIQUE (topic_hash, prompt_version))            -- the dedupe key
+              UNIQUE (topic_hash, prompt_version))            -- the dedupe key; also serves lookups,
+                                                              -- so no separate (topic_norm, ...) index
 
 enrollments  (user_id uuid FK users, course_id uuid FK courses,
-              via_job_id uuid FK jobs,                        -- job that generated, or was joined
+              via_job_id uuid FK jobs,                        -- job to follow; repointed on FAILED retry
               deduplicated boolean NOT NULL,                  -- true = no new generation for this user
               enrolled_at timestamptz NOT NULL,
               PRIMARY KEY (user_id, course_id))
@@ -191,11 +219,17 @@ lesson_revisions (lesson_id uuid FK lessons, revision int, content jsonb, create
 jobs         (id uuid PK, requested_by uuid FK users, course_id uuid FK courses, lesson_id uuid NULL,
               kind text CHECK (kind IN ('COURSE','LESSON_REGEN')),
               status text CHECK (status IN ('QUEUED','OUTLINING','GENERATING','COMPLETED','PARTIAL','FAILED','CANCELLED')),
-              idempotency_key text, request_hash text,
               total_lessons int, done_lessons int DEFAULT 0, failed_lessons int DEFAULT 0,
               error text, created_at, started_at, finished_at,
-              UNIQUE (requested_by, idempotency_key))
+              CHECK ((kind = 'LESSON_REGEN') = (lesson_id IS NOT NULL)))
               INDEX (course_id, created_at DESC);  INDEX (status) WHERE status IN ('QUEUED','OUTLINING','GENERATING')
+
+idempotency_keys (user_id uuid FK users, idempotency_key text CHECK (length 1..255),
+              request_hash bytea,                             -- sha256 of the request body
+              job_id uuid FK jobs, course_id uuid FK courses, deduplicated boolean,
+              created_at timestamptz,                         -- expires after 24h
+              PRIMARY KEY (user_id, idempotency_key))
+              INDEX (created_at)                              -- for the cleanup job
 
 outbox       (id bigserial PK, topic text, msg_key text, payload jsonb, headers jsonb,
               created_at timestamptz, published_at timestamptz NULL)
@@ -214,10 +248,13 @@ model_prices (provider text, model text, input_per_mtok numeric, output_per_mtok
 ```
 
 **How `POST /courses` resolves:**
-1. Normalise and hash the topic.
-2. `INSERT INTO courses ... ON CONFLICT (topic_hash, prompt_version) DO NOTHING`.
-   - If inserted: create the job, the enrollment (`deduplicated=false`) and an outbox row for `course.requested`.
-   - If the course already exists: create the enrollment (`deduplicated=true`, `via_job_id` = the course's latest COURSE job) and return that job's id. The user's SSE stream follows the existing generation, or gets a terminal snapshot right away.
+1. Normalise and hash the topic. If a live idempotency row exists for the key, replay it, or return `422` if the body differs.
+2. In one transaction, `INSERT INTO courses ... ON CONFLICT (topic_hash, prompt_version) DO NOTHING`.
+   - **If inserted:** create the job and the enrollment (`deduplicated=false`), plus an outbox row for `course.requested` from M2.
+   - **If the course exists and is FAILED:** lock it, reset it to GENERATING, create a new job, enrol the requester (`deduplicated=false`) and repoint every enrollment at the new job.
+   - **Otherwise:** create the enrollment (`deduplicated=true`, `via_job_id` = the course's latest COURSE job) and return that job's id. The user's SSE stream follows the existing generation, or gets a terminal snapshot right away.
+3. Claim the idempotency key in the same transaction.
+4. Generation runs after commit: synchronously in M1, via the outbox in M2.
 
 **Redis keys:**
 - `rl:user:{id}`: per-user token bucket.
@@ -318,8 +355,15 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
 
 0. **Skeleton (done, 2026-11-29, branch `m0-skeleton`):** monorepo, `deploy/compose` (Postgres 16, Kafka 4.3 KRaft, Redis 7), `contracts/` schemas with valid and invalid fixtures, Spring Boot and Go health-only skeletons, a single `ci.yml` (api, worker, contracts, compose jobs).
 1. **Thin end to end, sync:** Flyway schema (including courses, enrollments and topic-hash dedupe), `POST /courses`, Auth0 resource server. **The LLM client lives in Go from day one**: the API calls the worker over internal HTTP synchronously. Gemini adapter with structured output, plus the **fake adapter** switched by config. Also in this milestone:
-   - **Replace placeholder names** once the GitHub repo exists: the Java package `dev.texttolearn`, the Go module path `texttolearn/worker` (becomes `github.com/<owner>/text-to-learn/worker`), and the schema `$id` base `https://text-to-learn.example/`, in every schema, the validator and the contracts README.
-   - **Contracts update:** remove `preferredProvider` from `course.requested` (schema and fixtures).
+   - **Part A (done, 2026-11-29, PR #2):**
+     - Placeholder renames: `io.github.sourav108.texttolearn`, `github.com/Sourav108/text-to-learn/worker`, schema `$id`s under `https://github.com/Sourav108/text-to-learn/blob/main/contracts/`.
+     - `preferredProvider` removed from the contract.
+     - Flyway V1 and V2.
+     - Auth0 resource server, with a local-key `test` profile.
+     - `POST /courses` (idempotency with 24h expiry, dedupe, FAILED retry with enrollment repointing), `GET /courses/{id}`, `GET /jobs/{id}`.
+     - A `StubCourseGenerator` behind the `CourseGenerator` interface.
+     - Testcontainers integration tests.
+   - **Part B:** worker generate endpoint and API HTTP client (replacing the stub), `GET /lessons/{id}`, and the items below.
    - **Provider schema derivation:** the `Derive` function, the Gemini capability profile, golden snapshot tests, `CONTRACTS_DIR` loading with fail-fast; Docker builds and compose `build.context` move to the repo root.
    - **Probes:** API liveness and readiness groups; worker `/readyz` (contracts loaded; the Kafka condition is added in M2).
 2. **Async:** Kafka consumer groups, transactional outbox relay, job and lesson state machines, `course.outlined` step, `lesson_id` keying, SSE with snapshot on connect and 15s keep-alive, `GET /jobs/{id}`. Also:
@@ -410,6 +454,23 @@ Cut from the top:
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-11-29: Milestone 1 part A findings folded in**
+
+| Change | Why |
+|---|---|
+| Idempotency moved from `UNIQUE (requested_by, idempotency_key)` on `jobs` to a dedicated **`idempotency_keys`** table storing the request hash and response | Finding 1. A deduplicated request creates no job, so its key had nowhere to live and key reuse with a different body went undetected. |
+| **24-hour key expiry**: lookups ignore older rows, a claim upserts over an expired row, and an hourly batched `@Scheduled` cleanup uses a `created_at` index (V2) | Expiry was unspecified; without it the table grows forever and keys can never be reused. |
+| Topic normalisation **keeps `+ # . - / &`**, removes apostrophes, and turns only sentence punctuation into spaces; requires a letter or digit; 200 code points before and after NFKC | Finding 2. Stripping all punctuation merges "C++", "C#" and "C" (and ".NET" with "net"). |
+| **A FAILED course is retried** by the next request (locked reset to GENERATING, new job) instead of being deduplicated against | Finding 3. The unique dedupe key otherwise makes a failed topic permanently unrecoverable. |
+| On retry, **every enrollment's `via_job_id` is repointed at the new job**, and `GET /courses/{id}` exposes `currentJobId` | Finding 4. Users enrolled during the failed attempt were left following a superseded job. |
+| `GET /jobs/{id}` visible to the requester **and to anyone enrolled in the course** | Finding 4. Deduplicated users are handed another user's job ID. |
+| `GET /courses/{id}` returns structure and lesson summaries only; lesson content comes from `GET /lessons/{id}` (part B) | Finding 5. The plan said both serve content; a full course with content is around 600 KB. |
+| **`Idempotency-Key` required** (1–255 visible ASCII, per user); a replay must match the exact body | Finding 6. Requiredness and format were unspecified. |
+| `POST /courses` returns **`202` even in synchronous mode**; outcome is read from the job | Finding 7. Keeps the contract stable for M2's async flow. In M1 a generation failure is visible only in the job. |
+| `OUTLINING` documented as unused in synchronous mode | Finding 8. One call produces the outline and lessons. |
+| Dropped `INDEX (topic_norm, prompt_version) WHERE status = 'READY'` | Finding 9. The unique `(topic_hash, prompt_version)` constraint already serves the lookup. |
+| `jobs` gains `CHECK ((kind = 'LESSON_REGEN') = (lesson_id IS NOT NULL))`; Milestone 1 split into part A (done) and part B | Matches what V1 shipped, and records progress. |
 
 **2026-11-29: Milestone 0 findings folded in**
 

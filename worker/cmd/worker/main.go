@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"texttolearn/worker/internal/health"
+	"github.com/Sourav108/text-to-learn/worker/internal/health"
 )
 
 const shutdownTimeout = 10 * time.Second
