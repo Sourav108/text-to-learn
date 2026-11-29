@@ -19,7 +19,7 @@ A user enters a topic and gets a structured course: 3–6 modules, 3–5 lessons
 
 ## Architecture
 
-- **API service (Spring Boot):** REST endpoints, JWT auth via Auth0, rate limiting, job creation, transactional outbox relay, **sole writer of all state in Postgres**, Kafka consumer for results, SSE fan-out.
+- **API service (Spring Boot 4.2, Java 21):** REST endpoints, JWT auth via Auth0, rate limiting, job creation, transactional outbox relay, **sole writer of all state in Postgres**, Kafka consumer for results, SSE fan-out.
 - **Kafka (KRaft mode, single broker):** `course.requested`, `course.outlined`, `lesson.requested`, `lesson.completed`, plus DLQ topics. It uses real consumer groups, partition assignment and rebalancing. See [Kafka Topics](#kafka-topics).
 - **Worker service (Go):** a consumer group that consumes outline and lesson tasks, calls the LLM through a provider adapter (Gemini, Groq, fake), validates and repairs output, and publishes results. **Never writes to Postgres.** YouTube lookups happen in the API, which owns the `video_cache` table.
 - **PostgreSQL:** users, courses (shared), enrollments, modules, lessons (JSONB content), lesson revisions, jobs, outbox, LLM call log, video cache. Postgres is the source of truth and the dedupe store.
@@ -37,6 +37,26 @@ A user enters a topic and gets a structured course: 3–6 modules, 3–5 lessons
 | `fake` | Tests and all benchmarks | Selected by config. Tunable latency (fixed, normal, or replay of recorded samples), failure rate, 429 rate, invalid-JSON rate and semantic-error rate. Deterministic with a seed. |
 
 The worker has **one circuit breaker per provider** (`sony/gobreaker`). When Gemini's breaker is open, traffic goes to Groq. Exhausting a daily quota opens that provider's breaker until the quota resets. The adapter interface is small (`GenerateOutline`, `GenerateLesson`, `Repair`), so a third provider is one new adapter plus config.
+
+### Provider schema derivation
+
+Providers accept only part of JSON Schema in structured-output mode. For example, `oneOf`, `const`, `if/then` and string-length limits may be rejected, and OpenAI-style strict mode needs every property listed in `required`. The contracts cannot be sent as-is, and per-provider copies must not be maintained by hand.
+
+- **One source.** `contracts/llm/*.schema.json` stays the only hand-written LLM schema. There are no per-provider schema files in the repo except generated test snapshots (see below).
+- **Derived at worker startup.** Each adapter declares a **capability profile**: the keywords it accepts, whether it needs strict mode, and whether it supports unions. A pure function `Derive(contractSchema, profile)` turns the contract schema into what that provider accepts:
+  - keep the keywords the provider supports;
+  - rewrite known equivalents: `const` → one-value `enum`; `oneOf` → `anyOf` where unions are supported; otherwise flatten a discriminated union into one object with a `type` enum and every branch field optional (or nullable in strict mode);
+  - in strict mode, list every property in `required` and make optional ones nullable;
+  - drop everything else.
+- **Every dropped or loosened constraint is logged** once at startup per adapter, so the gap between what the provider enforces and what the contract demands is visible.
+- **Where the worker gets the schemas:** it loads them from `CONTRACTS_DIR` at startup and fails fast if they are missing or don't compile.
+  - The worker image is built with the **repo root as Docker build context** and `COPY contracts/ /contracts/`.
+  - Tests read `../../contracts` directly.
+  - The API puts `contracts/` on its classpath through Gradle `processResources`.
+  - Nothing copies schema files by hand.
+- **Snapshot tests.** The derived schema for each adapter is committed as a golden file (`worker/internal/llm/<provider>/testdata/derived.<name>.schema.json`), regenerated with `go test -update`, and CI fails if it drifts. Reviewers then see exactly what each provider is sent when a contract changes.
+- **The full contract validates every response, from every provider, regardless of what was sent**, followed by the semantic checks. The derived schema only raises first-try validity; it is never trusted as validation.
+- **Acceptance smoke test:** a manual workflow (`workflow_dispatch`, uses real keys, one call per provider per schema) confirms each provider accepts its derived schema. It is not part of PR CI, so it costs no quota there.
 
 ## Core APIs
 
@@ -80,12 +100,12 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 - **Consumers:** delivery is at-least-once. The API dedupes via conditional updates. Workers take `SET lesson:{id}:lock NX EX 300` in Redis before calling the LLM, so a redelivered message does not trigger a second call while the first is still running.
 
 ### Retries, backpressure, validation
-- Errors are either **retryable** (timeout, 5xx, 429, invalid JSON) or **terminal** (400, safety block, still invalid after repair, every provider's breaker open).
+- Errors are either **retryable** (timeout, 5xx, 429, invalid JSON) or **terminal** (400, safety block, still invalid after repair, every provider's breaker open, unknown event `schemaVersion`).
 - Workers take a token from a **global per-provider rate limiter in Redis** before each call, sized to that provider's free-tier RPM, and honour `Retry-After`. The per-user bucket at the API handles fairness; the global limiter protects quotas.
 - In-process retry: at most 3 attempts with 2s/4s/8s backoff and full jitter, then failover to the next provider, then DLQ.
 - **Validation pipeline, at most 3 LLM calls per lesson:**
   1. Structured output mode.
-  2. JSON Schema plus semantic checks (MCQ `answerIndex` in range, 3–5 lessons per module, no empty blocks).
+  2. Full contract schema (from `contracts/llm/`), then semantic checks the schema cannot express: no duplicate options within an MCQ, no duplicate lesson titles within a course, lesson `title` matching the requested title, and code blocks that are not empty after trimming. Counts and bounds (3–6 modules, 3–5 lessons per module, exactly 4 MCQ options, `answerIndex` 0–3) are enforced by the schema itself.
   3. Local cleanup (e.g. strip code fences).
   4. One repair call that sends the validator errors back to the model.
   5. One full regenerate.
@@ -94,15 +114,35 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 - **Shutdown:** on SIGTERM, finish the in-flight lesson (`terminationGracePeriodSeconds: 90`) and leave the group. The consumer session timeout is about 15s, so partitions are reassigned quickly after a hard kill.
 
 ### DLQ
-- Topics: `course.requested.dlq` and `lesson.requested.dlq`, with 30-day retention. Headers: `error_class`, `error_message`, `attempts`, `first_failed_at`, `worker_version`, `provider`, `traceparent`.
+- Topics: one `<topic>.dlq` per consumed topic: `course.requested.dlq` and `lesson.requested.dlq` (written by workers), and `course.outlined.dlq` and `lesson.completed.dlq` (written by the API). All have 30-day retention. Headers: `error_class`, `error_message`, `attempts`, `first_failed_at`, `worker_version`, `provider`, `traceparent`.
 - On terminal failure the worker publishes to the DLQ **and** sends `lesson.completed` with `status=FAILED`, so the job can finish as `PARTIAL`. The UI shows "Regenerate" on failed lessons.
 - A Grafana panel and alert fire when DLQ depth is above 0. Replay goes through `POST /admin/dlq/replay`.
+
+### Event versioning
+- Every consumer (worker and API) checks the envelope's `schemaVersion` against the versions it supports, before validating the payload.
+- **An unknown `schemaVersion` goes straight to that topic's DLQ with no retry**, is logged at **error** level (topic, partition, offset, `eventId`, `type`, received version, supported versions), and its offset is committed. Retrying cannot help: the consumer's code would have to change first.
+- DLQ header `error_class=UNKNOWN_SCHEMA_VERSION`. Unknown-version records are counted in their own metric, so a bad deploy shows up apart from LLM failures.
+- What happens to state afterwards:
+  - Lesson: if a dead-lettered event leaves a lesson in `QUEUED`, the sweeper handles it as usual (re-enqueue up to `max_attempts`, then `FAILED`).
+  - Course: if `course.outlined` is dead-lettered, the job is finalised as `FAILED` by the stuck-job rule.
+- Rollout rule: deploy consumers that understand version N+1 before any producer emits it. Producers keep emitting version N until all consumers are upgraded.
 
 ### SSE
 - **Auth:** the client uses `@microsoft/fetch-event-source`, which can send `Authorization: Bearer`, unlike native `EventSource`.
 - **Snapshot on connect:** the first event is a `snapshot` built from Postgres (job status, counts, per-lesson status), followed by deltas (`lesson.completed`, `lesson.failed`, `job.status`). Reconnects never depend on replay. Event ids are still sent. If the job is already terminal, the server sends the snapshot and `job.finished`, then closes.
 - **15-second keep-alive:** a `: ping` comment every 15s keeps the stream alive through Cloudflare's idle timeout. The server also sends `retry: 3000`, `X-Accel-Buffering: no` and `Cache-Control: no-cache`, sets an explicit `SseEmitter` timeout of 30 minutes, and turns on virtual threads.
 - **Multiple API replicas:** the replica that consumes a Kafka result writes to Postgres, then runs `PUBLISH job:{id}` on Redis. Every replica subscribes and forwards to its own connected clients.
+
+### Health probes
+- **API:**
+  - Liveness probe: `/actuator/health/liveness` (process only).
+  - Readiness probe: `/actuator/health/readiness`, which includes Postgres and Redis.
+  - Never use plain `/actuator/health` for liveness: once Postgres is a dependency, a database outage would restart every API pod and make things worse.
+- **Worker:**
+  - `/healthz`: liveness, process only.
+  - `/readyz`: readiness. Returns 200 only once the Kafka client is connected and has joined its consumer group, and the contracts are loaded and compiled.
+  - Workers serve no traffic, so `/readyz` is what rolling updates wait on, and it shows stuck workers in dashboards.
+- k8s also uses a `startupProbe` on the API (60s budget, per the resource budget) so slow JVM starts on 2 OCPU are not killed by liveness.
 
 ### Abuse and quota guards
 - At most **1 active generation per user** (joining an existing course does not count). At most **5 new generations per user per day**; enrollments into existing courses do not count.
@@ -198,6 +238,15 @@ Kafka runs in KRaft mode with a single broker and RF=1. Events are JSON, with sc
 | `lesson.requested` | **lesson_id** (spreads one course's lessons across partitions) | 12 | API (outbox) → worker group | 7d |
 | `lesson.completed` | course_id (keeps progress in order per course) | 6 | worker → API group | 7d |
 | `course.requested.dlq`, `lesson.requested.dlq` | same as source | 1 | worker → replay endpoint | 30d |
+| `course.outlined.dlq`, `lesson.completed.dlq` | same as source | 1 | API → replay endpoint | 30d |
+
+**Naming constraint:** topic names use **dots only, never underscores** (`<entity>.<event>`, plus `.dlq` for dead letters). Kafka maps both `.` and `_` to the same character in metric names, so mixing them can make two topics collide in metrics.
+
+**Topic provisioning:** auto-creation is off (`auto.create.topics.enable=false`). Applications never create topics.
+- `deploy/kafka/topics.txt` is the single declaration: one line per topic with name, partitions, `retention.ms` and `cleanup.policy`.
+- `deploy/kafka/create-topics.sh` reads it, runs `kafka-topics.sh --create --if-not-exists` for each topic, and raises the partition count on existing topics when the file asks for more. It never lowers partitions. It reports, but does not change, config drift, and it fails on any name containing `_`.
+- **Compose:** a one-shot `kafka-init` service runs the script after Kafka is healthy. `api` and `worker` depend on it with `condition: service_completed_successfully`.
+- **k3s:** the same script runs as a Kubernetes `Job` applied before the apps on every deploy. It is idempotent, so reruns are safe.
 
 **Envelope:**
 ```json
@@ -210,10 +259,10 @@ Kafka runs in KRaft mode with a single broker and RF=1. Events are JSON, with sc
 `traceparent` goes in Kafka headers (W3C/OTel).
 
 **Payloads:**
-- `course.requested`: `{ topic, topicNorm, promptVersion, constraints: { modules: [3,6], lessonsPerModule: [3,5] }, preferredProvider }`
-- `course.outlined`: `{ status: OK|FAILED, outline: { title, description, modules: [{ position, title, objectives[], videoQuery, lessons: [{ position, title }] }] }, usage, error? }`. When the API handles this event, it resolves videos: for each module it looks up `video_cache` by the normalised `videoQuery`, and on a miss runs one YouTube search and stores the result. The lookup runs outside the outline transaction, and a failure there never blocks lesson fan-out.
+- `course.requested`: `{ topic, topicNorm, promptVersion, constraints: { modules: { min: 3, max: 6 }, lessonsPerModule: { min: 3, max: 5 } } }`. There is no provider field: choosing the provider and failing over are worker concerns.
+- `course.outlined`: `{ status: OK|FAILED, outline?: <contracts/llm/course-outline.schema.json>, usage, error? }`. `outline` is required when `OK` and `error` when `FAILED`. The outline is the validated LLM output, embedded unchanged: `{ title, description, modules: [{ title, objectives[], videoQuery, lessons: [{ title }] }] }`. **Positions are array order** (1-based in Postgres). `videoQuery` is the search phrase for that module's single YouTube lookup. When the API handles this event, it resolves videos: for each module it looks up `video_cache` by the normalised `videoQuery`, and on a miss runs one YouTube search and stores the result. The lookup runs outside the outline transaction, and a failure there never blocks lesson fan-out.
 - `lesson.requested`: `{ lessonId, courseTitle, moduleTitle, moduleObjectives[], lessonTitle, siblingLessonTitles[], promptVersion, isRegeneration, revision }`
-- `lesson.completed`: `{ lessonId, revision, status: SUCCEEDED|FAILED, content?, contentSchemaVersion, usage: { calls: [{ purpose, provider, model, promptTokens, completionTokens, latencyMs, outcome }] }, error?: { class, message } }`
+- `lesson.completed`: `{ lessonId, revision, status: SUCCEEDED|FAILED, content?: <contracts/llm/lesson-content.schema.json>, contentSchemaVersion, usage: { calls: [{ purpose, provider, model, promptTokens, completionTokens, latencyMs, outcome }] }, error?: { class, message } }`
 
 Lesson content (~10–30 KB) stays well under Kafka's default 1 MB message size.
 
@@ -225,7 +274,7 @@ text-to-learn/
 │   ├── events/                #   JSON Schema per Kafka event + envelope
 │   ├── llm/                   #   course-outline.schema.json, lesson-content.schema.json
 │   └── examples/              #   golden fixtures used by api + worker tests
-├── api/                       # Spring Boot 3, Java 21, Gradle
+├── api/                       # Spring Boot 4.2, Java 21, Gradle 9 (wrapper)
 │   └── src/main/java/.../{course,enrollment,job,lesson,outbox,sse,ratelimit,auth,youtube,pdf,admin}
 │       src/main/resources/db/migration   # Flyway
 ├── worker/                    # Go
@@ -235,16 +284,22 @@ text-to-learn/
 ├── web/                       # React + Vite + TS, minimal
 ├── deploy/
 │   ├── compose/               # local dev: postgres, kafka (KRaft), redis, otel; same versions as prod
+│   ├── kafka/                 # topics.txt (single topic declaration) + create-topics.sh
 │   ├── k8s/base + overlays/oci   # kustomize
 │   ├── terraform/oci/         # VCN, A1 instance, block volume, budget alert
 │   └── observability/         # prometheus rules, grafana dashboards JSON
 ├── loadtest/k6/ + chaos/      # k6 scripts, kill-worker script
 ├── docs/adr/                  # 001-kafka-kraft, 002-outbox, 003-api-owns-state,
 │                              # 004-groq-failover, 005-course-dedupe, 006-fake-provider
-└── .github/workflows/         # path filters: api.yml, worker.yml, web.yml, deploy.yml
+└── .github/workflows/
+    ├── ci.yml                 # one workflow, jobs: api, worker, contracts, compose (+ web from M6)
+    ├── deploy.yml             # M5: build arm64 images, push to GHCR, deploy to k3s
+    └── provider-smoke.yml     # manual: derived schemas accepted by real providers
 ```
 
 Go validates schemas with `santhosh-tekuri/jsonschema` and Java with `networknt/json-schema-validator`. The Go Kafka client is **franz-go** (pure Go, no cgo, builds cleanly for arm64).
+
+Both Docker images build with the **repo root as context** (`docker build -f worker/Dockerfile .`), so they can include `contracts/` without copying files by hand. The fixture check runs with Ajv (Node) in the `contracts` CI job.
 
 **Deploy path:** Actions builds native arm64 images, pushes them to public GHCR, then a `deploy` job (main branch only, GitHub Environment with required approval) connects over SSH through the Cloudflare Tunnel and runs `kubectl apply -k`. The k3s API (6443) is never exposed. No Argo CD (~500 MB), and no self-hosted runner on the VM.
 
@@ -261,12 +316,19 @@ Go validates schemas with `santhosh-tekuri/jsonschema` and Java with `networknt/
 
 ## Milestones
 
-0. **Skeleton (½ day):** monorepo, `deploy/compose` (Postgres, Kafka KRaft, Redis), `contracts/` schemas with fixtures, CI running lint and tests for api and worker.
-1. **Thin end to end, sync:** Flyway schema (including courses, enrollments and topic-hash dedupe), `POST /courses`, Auth0 resource server. **The LLM client lives in Go from day one**: the API calls the worker over internal HTTP synchronously. Gemini adapter with structured output, plus the **fake adapter** switched by config.
-2. **Async:** Kafka consumer groups, transactional outbox relay, job and lesson state machines, `course.outlined` step, `lesson_id` keying, SSE with snapshot on connect and 15s keep-alive, `GET /jobs/{id}`.
-3. **Reliability:** validation and repair pipeline, retries with jitter, global per-provider limiter, a circuit breaker per provider, **Groq adapter and Gemini → Groq failover**, DLQ + replay, sweeper, graceful shutdown. Kill-worker chaos test running in CI.
+0. **Skeleton (done, 2026-11-29, branch `m0-skeleton`):** monorepo, `deploy/compose` (Postgres 16, Kafka 4.3 KRaft, Redis 7), `contracts/` schemas with valid and invalid fixtures, Spring Boot and Go health-only skeletons, a single `ci.yml` (api, worker, contracts, compose jobs).
+1. **Thin end to end, sync:** Flyway schema (including courses, enrollments and topic-hash dedupe), `POST /courses`, Auth0 resource server. **The LLM client lives in Go from day one**: the API calls the worker over internal HTTP synchronously. Gemini adapter with structured output, plus the **fake adapter** switched by config. Also in this milestone:
+   - **Replace placeholder names** once the GitHub repo exists: the Java package `dev.texttolearn`, the Go module path `texttolearn/worker` (becomes `github.com/<owner>/text-to-learn/worker`), and the schema `$id` base `https://text-to-learn.example/`, in every schema, the validator and the contracts README.
+   - **Contracts update:** remove `preferredProvider` from `course.requested` (schema and fixtures).
+   - **Provider schema derivation:** the `Derive` function, the Gemini capability profile, golden snapshot tests, `CONTRACTS_DIR` loading with fail-fast; Docker builds and compose `build.context` move to the repo root.
+   - **Probes:** API liveness and readiness groups; worker `/readyz` (contracts loaded; the Kafka condition is added in M2).
+2. **Async:** Kafka consumer groups, transactional outbox relay, job and lesson state machines, `course.outlined` step, `lesson_id` keying, SSE with snapshot on connect and 15s keep-alive, `GET /jobs/{id}`. Also:
+   - **Topic provisioning:** `deploy/kafka/topics.txt`, `create-topics.sh` (rejects `_`), and the compose `kafka-init` service.
+   - **Event versioning check** in every consumer: unknown `schemaVersion` → DLQ, no retry, error log.
+   - Worker `/readyz` adds the consumer-group-joined condition.
+3. **Reliability:** validation and repair pipeline, retries with jitter, global per-provider limiter, a circuit breaker per provider, **Groq adapter (strict-mode capability profile) and Gemini → Groq failover**, DLQ + replay (all four `.dlq` topics), sweeper, graceful shutdown, manual `provider-smoke.yml` workflow. Kill-worker chaos test running in CI.
 4. **Cost controls:** dedupe hit metrics, per-user bucket + daily quota (Bucket4j on Redis), `llm_calls` accounting, equivalent-cost report.
-5. **Deploy (before the UI):** Terraform + k3s + Cloudflare Tunnel + CI/CD + Prometheus/Grafana/OTel. This exposes arm64 and memory problems early, and observability exists before the numbers are needed.
+5. **Deploy (before the UI):** Terraform + k3s + Cloudflare Tunnel + CI/CD (`deploy.yml`) + Prometheus/Grafana/OTel, the topic-provisioning `Job`, and liveness, readiness and startup probes as defined in [Health probes](#health-probes). This exposes arm64 and memory problems early, and observability exists before the numbers are needed.
 6. **Product surface + numbers:** minimal React UI, YouTube (one search per module, cached in Postgres), PDF export, k6 run against the fake provider, README with architecture diagram and measured results.
 
 ## Stretch
@@ -348,6 +410,24 @@ Cut from the top:
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-11-29: Milestone 0 findings folded in**
+
+| Change | Why |
+|---|---|
+| New **Provider schema derivation** section: `contracts/llm/` stays the only source; each adapter derives its accepted subset at startup from a capability profile; dropped constraints are logged; derived schemas are golden-snapshotted in tests; the full contract validates every response; manual provider acceptance smoke test | M0 finding 1. Providers reject parts of JSON Schema (`oneOf`, `const`, `if/then`, length limits; strict-mode rules), so the contracts can't be sent as-is, and hand-kept per-provider copies would drift. |
+| New **topic provisioning**: `deploy/kafka/topics.txt` + idempotent `create-topics.sh`, run by a compose `kafka-init` service and a k8s `Job`; apps never create topics | M0 finding 2. Auto-creation is off, and nothing in the plan created topics with the right partitions and retention. |
+| New **Health probes** section: API liveness = `/actuator/health/liveness`, readiness includes Postgres and Redis; worker `/healthz` + `/readyz` (Kafka joined, contracts loaded); API startupProbe | M0 finding 3. Plain `/actuator/health` as liveness would restart every API pod during a Postgres outage. |
+| Spring Boot 3 → **4.2** in Architecture and Repo Layout | M0 finding 4. 4.2.0 is current and is what M0 uses. |
+| Repo layout: single **`ci.yml`** replaces per-folder workflows; `deploy.yml` (M5) and manual `provider-smoke.yml` listed; Docker builds use the repo root as context | M0 finding 5, plus what derivation needs to include `contracts/` without copying files by hand. |
+| `course.outlined` payload: embeds the LLM outline unchanged, **positions are array order**, `videoQuery` per module, no worker-side videos; `constraints` as `{min, max}` objects | M0 finding 6. Matches the contracts M0 shipped and the decision that the API does YouTube lookups. |
+| Semantic checks rewritten: schema enforces counts, exactly 4 MCQ options and `answerIndex` 0–3; code checks duplicate options, duplicate lesson titles, title match, empty code | M0 finding 7. Bounds that the schema now enforces were listed as code checks. |
+| New **Event versioning** subsection: unknown `schemaVersion` → DLQ with no retry, error-level log, own metric; consumer-first rollout rule. Added to the terminal error list | Decision on open point 8. Retrying an event the code cannot parse never helps. |
+| Added `course.outlined.dlq` and `lesson.completed.dlq` (written by the API) | Consequence of the versioning rule: the API's consumers need somewhere to dead-letter too. |
+| **`preferredProvider` dropped** from `course.requested`; contracts update scheduled in M1 | Decision on open point 9. Provider choice and failover are worker concerns. Note: `contracts/events/course.requested.schema.json` still has the field until M1. |
+| **Topic naming constraint**: dots only, never underscores; enforced by `create-topics.sh` | Decision on open point 10. `.` and `_` collide in Kafka metric names. |
+| **M1 task to replace placeholder names** (`dev.texttolearn`, `texttolearn/worker`, `text-to-learn.example` schema IDs) | Decision on open point 11. They were chosen before the GitHub repo existed. |
+| Milestones: M0 marked done; M1, M2, M3 and M5 list the new tasks above | Keeps every new design item tied to a milestone. |
 
 **2026-11-29: review folded in**
 
