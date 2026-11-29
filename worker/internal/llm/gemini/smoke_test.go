@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sourav108/text-to-learn/worker/internal/config"
 	"github.com/Sourav108/text-to-learn/worker/internal/contracts"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm"
 )
@@ -17,8 +18,11 @@ import (
 // run by the manual provider-smoke workflow, never in PR CI.
 func TestGeminiSmoke(t *testing.T) {
 	key, model := os.Getenv("GEMINI_API_KEY"), os.Getenv("GEMINI_MODEL")
-	if key == "" || model == "" {
-		t.Skip("GEMINI_API_KEY and GEMINI_MODEL are required")
+	if key == "" {
+		t.Skip("GEMINI_API_KEY is required")
+	}
+	if model == "" {
+		model = config.DefaultGeminiModel
 	}
 	s := set(t)
 	p, changes, err := New(Config{APIKey: key, Model: model}, s)

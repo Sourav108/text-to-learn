@@ -35,10 +35,26 @@ func TestReadsFakeTuning(t *testing.T) {
 	}
 }
 
+func TestGeminiModelDefaultsToFlashLiteAndCanBeOverridden(t *testing.T) {
+	c, err := Load(env(map[string]string{"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "k"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.GeminiModel != DefaultGeminiModel || DefaultGeminiModel != "gemini-flash-lite-latest" {
+		t.Fatalf("default model %q", c.GeminiModel)
+	}
+	c, err = Load(env(map[string]string{"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "k", "GEMINI_MODEL": "gemini-pinned-001"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.GeminiModel != "gemini-pinned-001" {
+		t.Fatalf("override ignored: %q", c.GeminiModel)
+	}
+}
+
 func TestRejectsInvalidSettings(t *testing.T) {
 	cases := map[string]map[string]string{
 		"gemini without key":   {"LLM_PROVIDER": "gemini", "GEMINI_MODEL": "m"},
-		"gemini without model": {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "k"},
 		"unknown provider":     {"LLM_PROVIDER": "openai"},
 		"rate above one":       {"FAKE_FAILURE_RATE": "1.5"},
 		"rate not a number":    {"FAKE_INVALID_JSON_RATE": "lots"},
@@ -57,7 +73,7 @@ func TestRejectsInvalidSettings(t *testing.T) {
 }
 
 func TestGeminiConfigDoesNotLeakTheKeyInErrors(t *testing.T) {
-	_, err := Load(env(map[string]string{"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "secret-key"}))
+	_, err := Load(env(map[string]string{"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "secret-key", "LESSON_CONCURRENCY": "0"}))
 	if err == nil || strings.Contains(err.Error(), "secret-key") {
 		t.Fatalf("err = %v", err)
 	}

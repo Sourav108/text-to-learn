@@ -15,6 +15,14 @@ const (
 	ProviderGemini = "gemini"
 )
 
+// DefaultGeminiModel is Google's moving alias for the current Flash-Lite
+// model. On the free tier Flash-Lite has the most headroom (about 15 RPM and
+// 500 requests/day, versus about 5 RPM and 20/day for Flash; Pro has no free
+// tier). Those figures change: verify on the AI Studio rate limit page.
+// Set GEMINI_MODEL to pin a version; responses record the concrete
+// modelVersion either way.
+const DefaultGeminiModel = "gemini-flash-lite-latest"
+
 // Config is the worker's configuration.
 type Config struct {
 	Port              string
@@ -57,7 +65,7 @@ func Load(getenv func(string) string) (Config, error) {
 		FakeInvalidJSONRate: r.rate("FAKE_INVALID_JSON_RATE"),
 
 		GeminiAPIKey:  r.str("GEMINI_API_KEY", ""),
-		GeminiModel:   r.str("GEMINI_MODEL", ""),
+		GeminiModel:   r.str("GEMINI_MODEL", DefaultGeminiModel),
 		GeminiBaseURL: r.str("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com"),
 	}
 	if r.integer("FAKE_SEED", 1) < 0 {
@@ -75,8 +83,8 @@ func Load(getenv func(string) string) (Config, error) {
 	switch c.Provider {
 	case ProviderFake:
 	case ProviderGemini:
-		if c.GeminiAPIKey == "" || c.GeminiModel == "" {
-			r.errs = append(r.errs, errors.New("LLM_PROVIDER=gemini needs GEMINI_API_KEY and GEMINI_MODEL"))
+		if c.GeminiAPIKey == "" {
+			r.errs = append(r.errs, errors.New("LLM_PROVIDER=gemini needs GEMINI_API_KEY"))
 		}
 	default:
 		r.errs = append(r.errs, fmt.Errorf("LLM_PROVIDER must be %q or %q, got %q", ProviderFake, ProviderGemini, c.Provider))
