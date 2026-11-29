@@ -363,7 +363,7 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
      - `POST /courses` (idempotency with 24h expiry, dedupe, FAILED retry with enrollment repointing), `GET /courses/{id}`, `GET /jobs/{id}`.
      - A `StubCourseGenerator` behind the `CourseGenerator` interface.
      - Testcontainers integration tests.
-   - **Part B:** worker generate endpoint and API HTTP client (replacing the stub), `GET /lessons/{id}`, and the items below.
+   - **Part B (done, 2026-11-29, branch `m1-worker`):** worker generate endpoint and API HTTP client (replacing the stub, which stays for tests as `ttl.generator.mode=stub`), `GET /lessons/{id}`, and the items below.
    - **Provider schema derivation:** the `Derive` function, the Gemini capability profile, golden snapshot tests, `CONTRACTS_DIR` loading with fail-fast; Docker builds and compose `build.context` move to the repo root.
    - **Probes:** API liveness and readiness groups; worker `/readyz` (contracts loaded; the Kafka condition is added in M2).
 2. **Async:** Kafka consumer groups, transactional outbox relay, job and lesson state machines, `course.outlined` step, `lesson_id` keying, SSE with snapshot on connect and 15s keep-alive, `GET /jobs/{id}`. Also:
@@ -454,6 +454,17 @@ Cut from the top:
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-11-29: Milestone 1 part B**
+
+| Change | Why |
+|---|---|
+| API `ttl.generator.mode` defaults to **`worker`** (`WorkerCourseGenerator`, JDK `HttpClient`); `stub` is kept for tests and offline runs | The stub was only a stand-in; tests still need a generator without a running worker. |
+| API read timeout (`WORKER_READ_TIMEOUT`, 150s) is longer than the worker's `GENERATE_TIMEOUT` (120s) | The worker then reports its own `TIMEOUT` with usage, instead of the API dropping the connection. |
+| A failed job's `error` is the worker's `CLASS: message`, cut to 500 characters; per-call usage is only logged until `llm_calls` (M4) | Users see why generation failed; token accounting stays in M4. |
+| `GET /lessons/{id}` returns position, status, `contentSchemaVersion` and `content` (null until SUCCEEDED), with the course's enrollment check | Same no-existence-leak rule as courses and jobs. |
+| Docker builds use the **repo root** as context with a root `.dockerignore`; the worker image ships `contracts/{llm,events,http}` at `CONTRACTS_DIR=/contracts` | The worker fails fast without its schemas, and the old per-service contexts could not reach `contracts/`. |
+| Worker `-healthcheck` probes `/readyz`; compose starts the API only after the worker is healthy | Compose dependencies wait on readiness, not just liveness. |
 
 **2026-11-29: Milestone 1 part A findings folded in**
 
