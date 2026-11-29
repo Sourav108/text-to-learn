@@ -64,7 +64,7 @@ jobs:
       - run: npm run validate
 
   compose:
-    name: compose (stack healthy + end-to-end)
+    name: compose (topics + stack healthy + end-to-end)
     runs-on: ubuntu-24.04
     needs: [api, worker]
     env:
@@ -86,21 +86,26 @@ jobs:
         run: deploy/compose/e2e/jwt.sh keys
       - name: Start infra and apps, wait for healthchecks
         run: $COMPOSE up -d --build --wait --wait-timeout 300
+      - name: "Kafka topics: created from topics.txt, rerun is a no-op, '_' rejected, partitions only grow"
+        run: $COMPOSE run --rm --no-deps --entrypoint /kafka-setup/test-create-topics.sh kafka-init
       - name: Probe health endpoints
         run: |
           curl -fsS http://localhost:8080/actuator/health/liveness
           curl -fsS http://localhost:8080/actuator/health/readiness
           curl -fsS http://localhost:8081/healthz
+          # 200 only once the worker's consumer has joined its group.
           curl -fsS http://localhost:8081/readyz
-      - name: Worker generates a course with the fake provider
+      - name: "Worker dev endpoint (DEV_GENERATE_ENDPOINT): provider smoke test, fake provider"
         run: |
           curl -fsS -X POST http://localhost:8081/v1/generate \
             -H 'Content-Type: application/json' \
             --data @contracts/examples/http/generate-request.valid.json \
             -o generate.json
           jq -e '(.lessons | length) == (.outline.modules | length)' generate.json
-      - name: "End to end: POST /courses -> worker -> Postgres -> GET /lessons"
+      - name: "End to end (sync): POST /courses -> worker -> Postgres -> GET /lessons"
         run: deploy/compose/e2e/run.sh
+      - name: "End to end (async outline): outbox -> course.requested -> worker -> course.outlined -> fan-out"
+        run: deploy/compose/e2e/run-async-outline.sh
       - name: Logs on failure
         if: failure()
         run: $COMPOSE logs
