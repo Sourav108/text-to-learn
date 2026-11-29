@@ -1,0 +1,16 @@
+{
+  "name": "text-to-learn-contracts",
+  "private": true,
+  "type": "module",
+  "description": "Validates contract fixtures against their JSON Schemas.",
+  "scripts": {
+    "validate": "node scripts/validate.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "ajv": "8.20.0",
+    "ajv-formats": "3.0.1"
+  }
+}

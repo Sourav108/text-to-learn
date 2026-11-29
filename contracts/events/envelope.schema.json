@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://text-to-learn.example/contracts/events/envelope.schema.json",
+  "title": "Event envelope",
+  "description": "Fields every Kafka event carries. Each event schema narrows `type` and defines `payload`. traceparent travels in Kafka headers, not here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["eventId", "type", "schemaVersion", "occurredAt", "jobId", "courseId", "attempt", "payload"],
+  "properties": {
+    "eventId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "type": { "enum": ["course.requested", "course.outlined", "lesson.requested", "lesson.completed"] },
+    "schemaVersion": { "type": "integer", "minimum": 1 },
+    "occurredAt": { "type": "string", "format": "date-time" },
+    "jobId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "courseId": { "$ref": "common.schema.json#/$defs/uuid" },
+    "attempt": { "type": "integer", "minimum": 1 },
+    "payload": { "type": "object" }
+  }
+}

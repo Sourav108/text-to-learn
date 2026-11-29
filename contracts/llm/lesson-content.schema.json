@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://text-to-learn.example/contracts/llm/lesson-content.schema.json",
+  "title": "Lesson content (LLM output)",
+  "description": "What the model must return for a lesson request. Self-contained (no $ref) so it can be adapted into provider structured-output schemas. Rules JSON Schema cannot express (e.g. no duplicate MCQ options) are semantic checks in the worker.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["title", "objectives", "blocks", "mcqs"],
+  "properties": {
+    "title": { "type": "string", "minLength": 3, "maxLength": 120 },
+    "objectives": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 6,
+      "items": { "type": "string", "minLength": 3, "maxLength": 200 }
+    },
+    "blocks": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 40,
+      "items": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": { "enum": ["heading", "paragraph", "code", "callout", "list"] }
+        },
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "required": ["type", "level", "text"],
+            "properties": {
+              "type": { "const": "heading" },
+              "level": { "enum": [2, 3] },
+              "text": { "type": "string", "minLength": 1, "maxLength": 200 }
+            }
+          },
+          {
+            "additionalProperties": false,
+            "required": ["type", "text"],
+            "properties": {
+              "type": { "const": "paragraph" },
+              "text": { "type": "string", "minLength": 1, "maxLength": 4000 }
+            }
+          },
+          {
+            "additionalProperties": false,
+            "required": ["type", "language", "code"],
+            "properties": {
+              "type": { "const": "code" },
+              "language": { "type": "string", "minLength": 1, "maxLength": 30 },
+              "code": { "type": "string", "minLength": 1, "maxLength": 6000 }
+            }
+          },
+          {
+            "additionalProperties": false,
+            "required": ["type", "variant", "text"],
+            "properties": {
+              "type": { "const": "callout" },
+              "variant": { "enum": ["info", "tip", "warning"] },
+              "text": { "type": "string", "minLength": 1, "maxLength": 1000 }
+            }
+          },
+          {
+            "additionalProperties": false,
+            "required": ["type", "ordered", "items"],
+            "properties": {
+              "type": { "const": "list" },
+              "ordered": { "type": "boolean" },
+              "items": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": { "type": "string", "minLength": 1, "maxLength": 500 }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "mcqs": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["question", "options", "answerIndex", "explanation"],
+        "properties": {
+          "question": { "type": "string", "minLength": 5, "maxLength": 400 },
+          "options": {
+            "description": "Exactly four options, so answerIndex can be bounded by the schema itself.",
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "answerIndex": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "explanation": { "type": "string", "minLength": 5, "maxLength": 800 }
+        }
+      }
+    }
+  }
+}

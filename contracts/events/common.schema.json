@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://text-to-learn.example/contracts/events/common.schema.json",
+  "title": "Shared definitions for event payloads",
+  "description": "Definitions only; never a message on its own, so it has no fixtures.",
+  "$defs": {
+    "uuid": { "type": "string", "format": "uuid" },
+    "provider": { "enum": ["gemini", "groq", "fake"] },
+    "llmCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["purpose", "provider", "model", "promptTokens", "completionTokens", "latencyMs", "outcome"],
+      "properties": {
+        "purpose": { "enum": ["OUTLINE", "LESSON", "REPAIR"] },
+        "provider": { "$ref": "#/$defs/provider" },
+        "model": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "promptTokens": { "type": "integer", "minimum": 0 },
+        "completionTokens": { "type": "integer", "minimum": 0 },
+        "latencyMs": { "type": "integer", "minimum": 0 },
+        "outcome": { "enum": ["OK", "INVALID_SYNTAX", "INVALID_SEMANTIC", "RATE_LIMITED", "ERROR", "SAFETY"] }
+      }
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["calls"],
+      "properties": {
+        "calls": { "type": "array", "items": { "$ref": "#/$defs/llmCall" } }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["class", "message"],
+      "properties": {
+        "class": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "message": { "type": "string", "maxLength": 2000 }
+      }
+    },
+    "range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min", "max"],
+      "properties": {
+        "min": { "type": "integer", "minimum": 1 },
+        "max": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

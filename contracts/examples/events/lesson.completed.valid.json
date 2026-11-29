@@ -1,0 +1,98 @@
+{
+  "eventId": "01937a8e-1c2b-7d3e-9f40-5a6b7c8d9e0f",
+  "schemaVersion": 1,
+  "occurredAt": "2026-11-29T10:00:00Z",
+  "jobId": "01937a8e-0000-7000-8000-000000000001",
+  "courseId": "01937a8e-0000-7000-8000-000000000002",
+  "attempt": 1,
+  "type": "lesson.completed",
+  "payload": {
+    "lessonId": "01937a8e-0000-7000-8000-000000000003",
+    "revision": 0,
+    "status": "SUCCEEDED",
+    "content": {
+      "title": "Consumer groups",
+      "objectives": [
+        "Describe how partitions are assigned within a consumer group"
+      ],
+      "blocks": [
+        {
+          "type": "heading",
+          "level": 2,
+          "text": "Why consumer groups exist"
+        },
+        {
+          "type": "paragraph",
+          "text": "A consumer group lets several consumers share the work of reading a topic. Each partition is read by exactly one member of the group."
+        },
+        {
+          "type": "code",
+          "language": "bash",
+          "code": "kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group demo"
+        },
+        {
+          "type": "callout",
+          "variant": "tip",
+          "text": "More consumers than partitions leaves some consumers idle."
+        },
+        {
+          "type": "list",
+          "ordered": false,
+          "items": [
+            "One partition, one consumer per group",
+            "Rebalances move partitions between members"
+          ]
+        }
+      ],
+      "mcqs": [
+        {
+          "question": "How many consumers in one group read a given partition?",
+          "options": [
+            "Exactly one",
+            "All of them",
+            "Two",
+            "None"
+          ],
+          "answerIndex": 0,
+          "explanation": "Kafka assigns each partition to a single member of the group."
+        },
+        {
+          "question": "What happens with 6 consumers on a 3-partition topic?",
+          "options": [
+            "All 6 share each partition",
+            "3 consumers sit idle",
+            "Kafka adds partitions",
+            "The group fails"
+          ],
+          "answerIndex": 1,
+          "explanation": "There are only 3 partitions to assign, so 3 members get none."
+        },
+        {
+          "question": "What triggers a rebalance?",
+          "options": [
+            "A message is produced",
+            "A topic is read",
+            "A member joins or leaves",
+            "An offset is committed"
+          ],
+          "answerIndex": 2,
+          "explanation": "Membership changes cause partitions to be reassigned."
+        }
+      ]
+    },
+    "contentSchemaVersion": 1,
+    "usage": {
+      "calls": [
+        {
+          "purpose": "LESSON",
+          "provider": "gemini",
+          "model": "gemini-flash",
+          "promptTokens": 412,
+          "completionTokens": 980,
+          "latencyMs": 5400,
+          "outcome": "OK"
+        }
+      ]
+    }
+  }
+}

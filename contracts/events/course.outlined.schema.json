@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://text-to-learn.example/contracts/events/course.outlined.schema.json",
+  "title": "course.outlined",
+  "description": "Worker -> API. Key: courseId. Result of the outline step. `outline` is required when status is OK, `error` when FAILED.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "properties": {
+    "type": { "const": "course.outlined" },
+    "schemaVersion": { "const": 1 },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "usage"],
+      "properties": {
+        "status": { "enum": ["OK", "FAILED"] },
+        "outline": { "$ref": "../llm/course-outline.schema.json" },
+        "usage": { "$ref": "common.schema.json#/$defs/usage" },
+        "error": { "$ref": "common.schema.json#/$defs/error" }
+      },
+      "if": { "properties": { "status": { "const": "OK" } } },
+      "then": { "required": ["outline"], "not": { "required": ["error"] } },
+      "else": { "required": ["error"], "not": { "required": ["outline"] } }
+    }
+  }
+}

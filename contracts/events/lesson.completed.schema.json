@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://text-to-learn.example/contracts/events/lesson.completed.schema.json",
+  "title": "lesson.completed",
+  "description": "Worker -> API. Key: courseId (keeps progress in order per course). `content` is required when SUCCEEDED, `error` when FAILED.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "properties": {
+    "type": { "const": "lesson.completed" },
+    "schemaVersion": { "const": 1 },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lessonId", "revision", "status", "contentSchemaVersion", "usage"],
+      "properties": {
+        "lessonId": { "$ref": "common.schema.json#/$defs/uuid" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "status": { "enum": ["SUCCEEDED", "FAILED"] },
+        "content": { "$ref": "../llm/lesson-content.schema.json" },
+        "contentSchemaVersion": { "type": "integer", "minimum": 1 },
+        "usage": { "$ref": "common.schema.json#/$defs/usage" },
+        "error": { "$ref": "common.schema.json#/$defs/error" }
+      },
+      "if": { "properties": { "status": { "const": "SUCCEEDED" } } },
+      "then": { "required": ["content"], "not": { "required": ["error"] } },
+      "else": { "required": ["error"], "not": { "required": ["content"] } }
+    }
+  }
+}
