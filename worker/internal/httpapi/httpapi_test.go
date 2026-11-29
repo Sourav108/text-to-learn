@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -30,7 +31,7 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 func handler(t *testing.T, gen Generator, timeout time.Duration) http.Handler {
 	t.Helper()
-	return New(gen, set(t), timeout, quiet)
+	return New(Options{Generator: gen, Contracts: set(t), Timeout: timeout, Log: quiet})
 }
 
 func validRequest(t *testing.T) []byte {
@@ -116,6 +117,36 @@ func TestOnlyPostIsAllowedAndProbesAreUp(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s status %d", path, rec.Code)
 		}
+	}
+}
+
+func TestGenerateIsNotServedUnlessEnabled(t *testing.T) {
+	h := New(Options{Contracts: set(t), Timeout: time.Second, Log: quiet})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/v1/generate",
+		bytes.NewReader(validRequest(t))))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST /v1/generate without the dev flag: status %d, want 404", rec.Code)
+	}
+}
+
+func TestReadyzReportsTheReadinessCheck(t *testing.T) {
+	notReady := errors.New("kafka consumer has not joined group ttl-worker")
+	h := New(Options{Ready: func() error { return notReady }, Contracts: set(t), Log: quiet})
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil))
+		return rec
+	}
+	if rec := get("/readyz"); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "not joined") {
+		t.Fatalf("not ready: %d %s", rec.Code, rec.Body)
+	}
+	if rec := get("/healthz"); rec.Code != http.StatusOK {
+		t.Fatalf("liveness must not depend on readiness: %d", rec.Code)
+	}
+	notReady = nil
+	if rec := get("/readyz"); rec.Code != http.StatusOK {
+		t.Fatalf("ready: %d %s", rec.Code, rec.Body)
 	}
 }
 
