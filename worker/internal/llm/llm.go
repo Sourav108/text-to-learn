@@ -1,0 +1,127 @@
+// Package llm defines the provider adapter interface. Adapters only talk to a
+// model and return its raw output; validation against the contracts happens in
+// the generate package, for every provider, regardless of what schema the
+// adapter sent.
+package llm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// Purpose of a call, as recorded in usage (contracts/events/common llmCall.purpose).
+type Purpose string
+
+// Call purposes.
+const (
+	PurposeOutline Purpose = "OUTLINE"
+	PurposeLesson  Purpose = "LESSON"
+	PurposeRepair  Purpose = "REPAIR"
+)
+
+// Outcome of a call (contracts/events/common llmCall.outcome).
+type Outcome string
+
+// Call outcomes.
+const (
+	OutcomeOK              Outcome = "OK"
+	OutcomeInvalidSyntax   Outcome = "INVALID_SYNTAX"
+	OutcomeInvalidSchema   Outcome = "INVALID_SCHEMA"
+	OutcomeInvalidSemantic Outcome = "INVALID_SEMANTIC"
+	OutcomeRateLimited     Outcome = "RATE_LIMITED"
+	OutcomeError           Outcome = "ERROR"
+	OutcomeSafety          Outcome = "SAFETY"
+)
+
+// Range is an inclusive bound.
+type Range struct {
+	Min int `json:"min"`
+	Max int `json:"max"`
+}
+
+// Constraints bound the course shape.
+type Constraints struct {
+	Modules          Range `json:"modules"`
+	LessonsPerModule Range `json:"lessonsPerModule"`
+}
+
+// OutlineRequest asks for a course outline.
+type OutlineRequest struct {
+	Topic         string
+	TopicNorm     string
+	PromptVersion int
+	Constraints   Constraints
+}
+
+// LessonRequest asks for one lesson's content.
+type LessonRequest struct {
+	TopicNorm           string
+	PromptVersion       int
+	CourseTitle         string
+	ModuleTitle         string
+	ModuleObjectives    []string
+	LessonTitle         string
+	SiblingLessonTitles []string
+	// ModuleIndex and LessonIndex are zero-based positions; adapters may use
+	// them (the fake adapter derives its deterministic randomness from them).
+	ModuleIndex int
+	LessonIndex int
+}
+
+// RepairRequest asks the model to fix output that failed validation.
+type RepairRequest struct {
+	// Contract is the contracts/ name the output must satisfy.
+	Contract string
+	// Original is the output that failed.
+	Original []byte
+	// Problems are the validator's messages.
+	Problems []string
+	// Key identifies the original request (for deterministic adapters).
+	Key string
+}
+
+// Call describes one model call for usage accounting.
+type Call struct {
+	Purpose          Purpose `json:"purpose"`
+	Provider         string  `json:"provider"`
+	Model            string  `json:"model"`
+	PromptTokens     int     `json:"promptTokens"`
+	CompletionTokens int     `json:"completionTokens"`
+	LatencyMs        int64   `json:"latencyMs"`
+	Outcome          Outcome `json:"outcome"`
+}
+
+// Result is the model's raw text output (expected to be JSON) and the call record.
+type Result struct {
+	Raw  []byte
+	Call Call
+}
+
+// Provider is one LLM backend.
+type Provider interface {
+	Name() string
+	GenerateOutline(ctx context.Context, req OutlineRequest) (Result, error)
+	GenerateLesson(ctx context.Context, req LessonRequest) (Result, error)
+	Repair(ctx context.Context, req RepairRequest) (Result, error)
+}
+
+// Error is a failed call. Call is filled in as far as known, so usage can
+// still be recorded.
+type Error struct {
+	Outcome   Outcome
+	Retryable bool
+	Msg       string
+	Call      Call
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("%s: %s", e.Outcome, e.Msg)
+}
+
+// AsError unwraps an *Error.
+func AsError(err error) (*Error, bool) {
+	var e *Error
+	ok := errors.As(err, &e)
+	return e, ok
+}

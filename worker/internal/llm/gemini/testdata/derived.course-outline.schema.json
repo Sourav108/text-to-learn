@@ -1,0 +1,90 @@
+{
+  "description": "What the model must return for an outline request. Self-contained (no $ref) so it can be adapted into provider structured-output schemas. Module and lesson positions are their array order.",
+  "properties": {
+    "description": {
+      "maxLength": 600,
+      "minLength": 10,
+      "type": "STRING"
+    },
+    "modules": {
+      "items": {
+        "properties": {
+          "lessons": {
+            "items": {
+              "properties": {
+                "title": {
+                  "maxLength": 120,
+                  "minLength": 3,
+                  "type": "STRING"
+                }
+              },
+              "propertyOrdering": [
+                "title"
+              ],
+              "required": [
+                "title"
+              ],
+              "type": "OBJECT"
+            },
+            "maxItems": 5,
+            "minItems": 3,
+            "type": "ARRAY"
+          },
+          "objectives": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 3,
+              "type": "STRING"
+            },
+            "maxItems": 6,
+            "minItems": 1,
+            "type": "ARRAY"
+          },
+          "title": {
+            "maxLength": 120,
+            "minLength": 3,
+            "type": "STRING"
+          },
+          "videoQuery": {
+            "description": "Search phrase used for this module's single YouTube lookup.",
+            "maxLength": 100,
+            "minLength": 3,
+            "type": "STRING"
+          }
+        },
+        "propertyOrdering": [
+          "title",
+          "objectives",
+          "videoQuery",
+          "lessons"
+        ],
+        "required": [
+          "title",
+          "objectives",
+          "videoQuery",
+          "lessons"
+        ],
+        "type": "OBJECT"
+      },
+      "maxItems": 6,
+      "minItems": 3,
+      "type": "ARRAY"
+    },
+    "title": {
+      "maxLength": 120,
+      "minLength": 3,
+      "type": "STRING"
+    }
+  },
+  "propertyOrdering": [
+    "title",
+    "description",
+    "modules"
+  ],
+  "required": [
+    "title",
+    "description",
+    "modules"
+  ],
+  "type": "OBJECT"
+}

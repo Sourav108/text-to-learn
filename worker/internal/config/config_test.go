@@ -1,0 +1,64 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func env(m map[string]string) func(string) string {
+	return func(k string) string { return m[k] }
+}
+
+func TestDefaultsRunTheFakeProvider(t *testing.T) {
+	c, err := Load(env(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Provider != ProviderFake || c.Port != "8081" || c.GenerateTimeout != 120*time.Second ||
+		c.LessonConcurrency != 4 || c.WriteTimeout() != 135*time.Second {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestReadsFakeTuning(t *testing.T) {
+	c, err := Load(env(map[string]string{
+		"FAKE_SEED": "42", "FAKE_LATENCY": "50ms", "FAKE_LATENCY_JITTER": "10ms",
+		"FAKE_FAILURE_RATE": "0.1", "FAKE_INVALID_JSON_RATE": "0.25",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.FakeSeed != 42 || c.FakeLatency != 50*time.Millisecond || c.FakeJitter != 10*time.Millisecond ||
+		c.FakeFailureRate != 0.1 || c.FakeInvalidJSONRate != 0.25 {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestRejectsInvalidSettings(t *testing.T) {
+	cases := map[string]map[string]string{
+		"gemini without key":   {"LLM_PROVIDER": "gemini", "GEMINI_MODEL": "m"},
+		"gemini without model": {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "k"},
+		"unknown provider":     {"LLM_PROVIDER": "openai"},
+		"rate above one":       {"FAKE_FAILURE_RATE": "1.5"},
+		"rate not a number":    {"FAKE_INVALID_JSON_RATE": "lots"},
+		"bad duration":         {"FAKE_LATENCY": "fast"},
+		"zero timeout":         {"GENERATE_TIMEOUT": "0s"},
+		"too much concurrency": {"LESSON_CONCURRENCY": "50"},
+		"negative seed":        {"FAKE_SEED": "-1"},
+	}
+	for name, vars := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(env(vars)); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+}
+
+func TestGeminiConfigDoesNotLeakTheKeyInErrors(t *testing.T) {
+	_, err := Load(env(map[string]string{"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "secret-key"}))
+	if err == nil || strings.Contains(err.Error(), "secret-key") {
+		t.Fatalf("err = %v", err)
+	}
+}
