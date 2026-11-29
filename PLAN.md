@@ -1,0 +1,376 @@
+# Text-to-Learn: Backend-First AI Course Generator
+
+**Owner:** Sourav Saha
+**Goal:** A portfolio project that shows senior backend skills (distributed async processing, reliability, LLM integration) rather than a frontend-heavy MERN demo.
+
+## Problem
+
+A user enters a topic and gets a structured course: 3–6 modules, 3–5 lessons each, with objectives, rich content blocks, MCQs and video suggestions. LLM calls are slow, flaky and expensive, so the real engineering problem is generating, validating, storing and serving this content reliably at scale.
+
+## What Makes It Mine
+
+- Backend in Spring Boot (Java 21), with Go for the worker service, instead of Node/Express.
+- Async, event-driven generation: the API returns a job ID at once, a transactional outbox publishes to Kafka, Kafka fans out one task per lesson, Go workers in a consumer group generate in parallel, and the client tracks progress over SSE.
+- Reliability: transactional outbox, an API-owned job state machine, idempotency keys, idempotent consumers, retries with exponential backoff and jitter, dead-letter topics with replay, a stuck-lesson sweeper, a circuit breaker per LLM provider, and **real cross-provider failover (Gemini → Groq)** behind a provider adapter interface.
+- Strict output validation: LLM JSON is checked against shared JSON Schemas plus semantic rules, repaired or regenerated when invalid, and syntax and semantic failure rates are tracked separately.
+- Cost and latency control: generated courses are **deduplicated across users** by a hash of the normalised topic, with per-user enrollments pointing at the shared course. A per-user token bucket plus a daily quota limit usage, a global per-provider limiter protects free-tier quotas, and tokens plus equivalent cost are tracked per course.
+- Benchmarks that measure the system, not the vendor: a **config-switchable fake LLM provider** with tunable latency and failure rates drives all performance numbers.
+- Observability: Prometheus metrics, Grafana dashboards and OpenTelemetry tracing across API, Kafka and workers.
+
+## Architecture
+
+- **API service (Spring Boot):** REST endpoints, JWT auth via Auth0, rate limiting, job creation, transactional outbox relay, **sole writer of all state in Postgres**, Kafka consumer for results, SSE fan-out.
+- **Kafka (KRaft mode, single broker):** `course.requested`, `course.outlined`, `lesson.requested`, `lesson.completed`, plus DLQ topics. It uses real consumer groups, partition assignment and rebalancing. See [Kafka Topics](#kafka-topics).
+- **Worker service (Go):** a consumer group that consumes outline and lesson tasks, calls the LLM through a provider adapter (Gemini, Groq, fake), validates and repairs output, and publishes results. **Never writes to Postgres.** YouTube lookups happen in the API, which owns the `video_cache` table.
+- **PostgreSQL:** users, courses (shared), enrollments, modules, lessons (JSONB content), lesson revisions, jobs, outbox, LLM call log, video cache. Postgres is the source of truth and the dedupe store.
+- **Redis:** rate limits (per user and per provider), worker locks, cancel flags, SSE pub/sub fan-out across API replicas, hot read cache for course JSON.
+- **contracts/:** JSON Schemas for LLM output and Kafka events, shared by Java, Go and the web app and validated in CI.
+- **Frontend:** a thin React app for prompt input, a progress view and the lesson renderer. Kept minimal on purpose.
+- **Deployment:** Docker (multi-arch, arm64), Kubernetes (k3s on OCI Always Free), Cloudflare Tunnel for public HTTPS, GitHub Actions CI/CD, Terraform for infrastructure.
+
+### LLM providers
+
+| Adapter | Role | Notes |
+|---|---|---|
+| `gemini` | Primary | Google AI Studio key from a GCP project with **no billing account**. Uses structured output (`responseMimeType: application/json` + `responseSchema`). |
+| `openaicompat` → **Groq** | Failover | Free tier, OpenAI-compatible API. Choose the model from Groq's current free-tier list. Uses JSON or structured-output mode where the model supports it; the validator runs regardless. A second provider survives a Gemini outage, which a second Gemini model would not. |
+| `fake` | Tests and all benchmarks | Selected by config. Tunable latency (fixed, normal, or replay of recorded samples), failure rate, 429 rate, invalid-JSON rate and semantic-error rate. Deterministic with a seed. |
+
+The worker has **one circuit breaker per provider** (`sony/gobreaker`). When Gemini's breaker is open, traffic goes to Groq. Exhausting a daily quota opens that provider's breaker until the quota resets. The adapter interface is small (`GenerateOutline`, `GenerateLesson`, `Repair`), so a third provider is one new adapter plus config.
+
+## Core APIs
+
+- `POST /courses` (header `Idempotency-Key`) returns `202 { jobId, courseId, deduplicated }`. If a course with the same topic hash already exists (ready or still generating), the user is enrolled in it and no new generation starts.
+- `GET /jobs/{id}` returns job status as JSON. This is the polling fallback and is used by tests.
+- `GET /jobs/{id}/events` streams progress over SSE: a snapshot on connect, then deltas.
+- `POST /jobs/{id}/cancel` cancels a non-terminal job.
+- `GET /courses` lists the caller's enrolled courses.
+- `GET /courses/{id}` and `GET /lessons/{id}` serve content (enrollment required).
+- `POST /lessons/{id}/regenerate` (header `Idempotency-Key`) is async and returns `202 { jobId }`.
+- `GET /lessons/{id}/pdf` exports the lesson as a PDF, generated on the server.
+- `POST /admin/dlq/replay?jobId=` re-drives a job's DLQ records (admin only).
+
+## State Machines
+
+```
+Job:    QUEUED ─▶ OUTLINING ─▶ GENERATING ─▶ COMPLETED
+           │           │            ├───────▶ PARTIAL   (≥1 lesson FAILED, rest SUCCEEDED)
+           │           └──────────▶ FAILED   (outline failed after retries)
+           └──────────────────────▶ CANCELLED (user cancel, any non-terminal state)
+
+Lesson: PENDING ─▶ QUEUED ─▶ SUCCEEDED
+                      ├────▶ FAILED ─(regenerate)─▶ QUEUED
+                      └────▶ QUEUED (sweeper re-enqueue after timeout)
+SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
+```
+
+- **The API is the only writer of state.** Workers read Kafka, call the LLM and publish results.
+- Every transition is a **conditional UPDATE** (`... WHERE id = ? AND status = 'QUEUED'`). If 0 rows change, the event was a duplicate and is ignored. Job counters (`done_lessons`, `failed_lessons`) are incremented in the same transaction, only when a row changed.
+- **Outline step:** `course.requested` → worker generates the outline → `course.outlined` → the API inserts modules and lessons and fans out `lesson.requested` through the outbox, all in one transaction.
+- **Sweeper** (API, every 60s): lessons in `QUEUED` longer than 10 minutes are re-enqueued up to `max_attempts`, and after that marked `FAILED`. Jobs non-terminal for more than 30 minutes are finalised.
+- **Cancel:** sets `CANCELLED` and the Redis key `job:{id}:cancelled`. Workers skip tasks for cancelled jobs. A job with other users enrolled waiting on it is not cancelled: only that user's enrollment is removed.
+- **Regenerating a shared course:** creates a new revision of the shared lesson that all enrollees see. History is kept in `lesson_revisions`. Per-user forks are out of scope.
+
+## Reliability Design
+
+### Idempotency
+- **HTTP:** a unique `(user_id, idempotency_key)` on `jobs`. The same key with the same body returns the original response. The same key with a different body returns `422`.
+- **Job creation uses a transactional outbox:** the job, course or enrollment, and outbox rows are written in one transaction. A polling relay (`@Scheduled`, `SELECT ... FOR UPDATE SKIP LOCKED`, publish, set `published_at`) sends them to Kafka. Idempotent producers on both Java and Go. No Debezium (does not fit the memory budget).
+- **Course dedupe is enforced by a unique constraint** on `(topic_hash, prompt_version)`. `INSERT ... ON CONFLICT DO NOTHING` decides atomically whether a request starts a generation or joins an existing one. This also covers concurrent identical requests, with no separate in-flight lock.
+- **Consumers:** delivery is at-least-once. The API dedupes via conditional updates. Workers take `SET lesson:{id}:lock NX EX 300` in Redis before calling the LLM, so a redelivered message does not trigger a second call while the first is still running.
+
+### Retries, backpressure, validation
+- Errors are either **retryable** (timeout, 5xx, 429, invalid JSON) or **terminal** (400, safety block, still invalid after repair, every provider's breaker open).
+- Workers take a token from a **global per-provider rate limiter in Redis** before each call, sized to that provider's free-tier RPM, and honour `Retry-After`. The per-user bucket at the API handles fairness; the global limiter protects quotas.
+- In-process retry: at most 3 attempts with 2s/4s/8s backoff and full jitter, then failover to the next provider, then DLQ.
+- **Validation pipeline, at most 3 LLM calls per lesson:**
+  1. Structured output mode.
+  2. JSON Schema plus semantic checks (MCQ `answerIndex` in range, 3–5 lessons per module, no empty blocks).
+  3. Local cleanup (e.g. strip code fences).
+  4. One repair call that sends the validator errors back to the model.
+  5. One full regenerate.
+  6. DLQ.
+- **Offsets:** auto-commit is off. A record is committed only after its result is published, so `kill -9` means redelivery, never loss.
+- **Shutdown:** on SIGTERM, finish the in-flight lesson (`terminationGracePeriodSeconds: 90`) and leave the group. The consumer session timeout is about 15s, so partitions are reassigned quickly after a hard kill.
+
+### DLQ
+- Topics: `course.requested.dlq` and `lesson.requested.dlq`, with 30-day retention. Headers: `error_class`, `error_message`, `attempts`, `first_failed_at`, `worker_version`, `provider`, `traceparent`.
+- On terminal failure the worker publishes to the DLQ **and** sends `lesson.completed` with `status=FAILED`, so the job can finish as `PARTIAL`. The UI shows "Regenerate" on failed lessons.
+- A Grafana panel and alert fire when DLQ depth is above 0. Replay goes through `POST /admin/dlq/replay`.
+
+### SSE
+- **Auth:** the client uses `@microsoft/fetch-event-source`, which can send `Authorization: Bearer`, unlike native `EventSource`.
+- **Snapshot on connect:** the first event is a `snapshot` built from Postgres (job status, counts, per-lesson status), followed by deltas (`lesson.completed`, `lesson.failed`, `job.status`). Reconnects never depend on replay. Event ids are still sent. If the job is already terminal, the server sends the snapshot and `job.finished`, then closes.
+- **15-second keep-alive:** a `: ping` comment every 15s keeps the stream alive through Cloudflare's idle timeout. The server also sends `retry: 3000`, `X-Accel-Buffering: no` and `Cache-Control: no-cache`, sets an explicit `SseEmitter` timeout of 30 minutes, and turns on virtual threads.
+- **Multiple API replicas:** the replica that consumes a Kafka result writes to Postgres, then runs `PUBLISH job:{id}` on Redis. Every replica subscribes and forwards to its own connected clients.
+
+### Abuse and quota guards
+- At most **1 active generation per user** (joining an existing course does not count). At most **5 new generations per user per day**; enrollments into existing courses do not count.
+- The topic is capped at 200 characters and inserted into the prompt as quoted data. Safety blocks are rejected.
+
+## Data Model
+
+Constraints use `text` + `CHECK`, not Postgres enums. IDs are UUIDv7, generated in the application.
+
+**Topic normalisation:** NFKC, lowercase, trim, collapse whitespace, strip punctuation. `topic_hash = sha256(topic_norm)`. Normalisation is lexical only: "Intro to Python" and "Python basics" are different courses.
+
+```sql
+users        (id uuid PK, auth0_sub text UNIQUE NOT NULL, email text, created_at timestamptz NOT NULL)
+
+courses      (id uuid PK,                                     -- shared across users, no owner
+              topic_display text NOT NULL,                    -- first requester's wording
+              topic_norm text NOT NULL, topic_hash bytea NOT NULL,
+              prompt_version int NOT NULL,
+              title text, description text,
+              status text CHECK (status IN ('GENERATING','READY','PARTIAL','FAILED')),
+              created_by uuid FK users, created_at, updated_at,
+              UNIQUE (topic_hash, prompt_version))            -- the dedupe key
+
+enrollments  (user_id uuid FK users, course_id uuid FK courses,
+              via_job_id uuid FK jobs,                        -- job that generated, or was joined
+              deduplicated boolean NOT NULL,                  -- true = no new generation for this user
+              enrolled_at timestamptz NOT NULL,
+              PRIMARY KEY (user_id, course_id))
+              INDEX (course_id)
+
+modules      (id uuid PK, course_id uuid FK courses ON DELETE CASCADE, position smallint,
+              title text, objectives jsonb, video_query text,
+              UNIQUE (course_id, position))
+
+lessons      (id uuid PK, module_id uuid FK modules ON DELETE CASCADE, course_id uuid FK courses,
+              position smallint, title text,
+              status text CHECK (status IN ('PENDING','QUEUED','SUCCEEDED','FAILED')),
+              content jsonb NULL, content_schema_version int, revision int NOT NULL DEFAULT 0,
+              attempts int NOT NULL DEFAULT 0, last_error text, queued_at timestamptz, updated_at,
+              UNIQUE (module_id, position))
+              INDEX (course_id, status);  INDEX (status, queued_at) WHERE status = 'QUEUED'
+
+lesson_revisions (lesson_id uuid FK lessons, revision int, content jsonb, created_at,
+              PRIMARY KEY (lesson_id, revision))
+
+jobs         (id uuid PK, requested_by uuid FK users, course_id uuid FK courses, lesson_id uuid NULL,
+              kind text CHECK (kind IN ('COURSE','LESSON_REGEN')),
+              status text CHECK (status IN ('QUEUED','OUTLINING','GENERATING','COMPLETED','PARTIAL','FAILED','CANCELLED')),
+              idempotency_key text, request_hash text,
+              total_lessons int, done_lessons int DEFAULT 0, failed_lessons int DEFAULT 0,
+              error text, created_at, started_at, finished_at,
+              UNIQUE (requested_by, idempotency_key))
+              INDEX (course_id, created_at DESC);  INDEX (status) WHERE status IN ('QUEUED','OUTLINING','GENERATING')
+
+outbox       (id bigserial PK, topic text, msg_key text, payload jsonb, headers jsonb,
+              created_at timestamptz, published_at timestamptz NULL)
+              INDEX (id) WHERE published_at IS NULL
+
+llm_calls    (id bigserial PK, job_id uuid, lesson_id uuid NULL,
+              purpose text,       -- OUTLINE | LESSON | REPAIR
+              provider text, model text, prompt_tokens int, completion_tokens int, latency_ms int,
+              outcome text,       -- OK | INVALID_SYNTAX | INVALID_SEMANTIC | RATE_LIMITED | ERROR | SAFETY
+              created_at)         -- written by the API from lesson.completed.usage
+
+video_cache  (query_norm text PK, results jsonb, fetched_at timestamptz)   -- one YouTube search per module
+
+model_prices (provider text, model text, input_per_mtok numeric, output_per_mtok numeric,
+              PRIMARY KEY (provider, model))                  -- "equivalent cost" at paid list prices
+```
+
+**How `POST /courses` resolves:**
+1. Normalise and hash the topic.
+2. `INSERT INTO courses ... ON CONFLICT (topic_hash, prompt_version) DO NOTHING`.
+   - If inserted: create the job, the enrollment (`deduplicated=false`) and an outbox row for `course.requested`.
+   - If the course already exists: create the enrollment (`deduplicated=true`, `via_job_id` = the course's latest COURSE job) and return that job's id. The user's SSE stream follows the existing generation, or gets a terminal snapshot right away.
+
+**Redis keys:**
+- `rl:user:{id}`: per-user token bucket.
+- `rl:provider:{provider}`: global per-provider limiter.
+- `lesson:{id}:lock`: worker lock.
+- `job:{id}:cancelled`: cancel flag.
+- `course:{id}:json`: hot read cache, 1h TTL.
+- Pub/sub channel `job:{id}`: SSE fan-out.
+
+## Kafka Topics
+
+Kafka runs in KRaft mode with a single broker and RF=1. Events are JSON, with schemas in `contracts/events/` and no Schema Registry.
+
+| Topic | Key | Partitions | Producer → Consumer | Retention |
+|---|---|---|---|---|
+| `course.requested` | course_id | 3 | API (outbox) → worker group | 7d |
+| `course.outlined` | course_id | 3 | worker → API group | 7d |
+| `lesson.requested` | **lesson_id** (spreads one course's lessons across partitions) | 12 | API (outbox) → worker group | 7d |
+| `lesson.completed` | course_id (keeps progress in order per course) | 6 | worker → API group | 7d |
+| `course.requested.dlq`, `lesson.requested.dlq` | same as source | 1 | worker → replay endpoint | 30d |
+
+**Envelope:**
+```json
+{
+  "eventId": "uuidv7", "type": "lesson.requested", "schemaVersion": 1,
+  "occurredAt": "2026-11-29T10:00:00Z", "jobId": "…", "courseId": "…", "attempt": 1,
+  "payload": { }
+}
+```
+`traceparent` goes in Kafka headers (W3C/OTel).
+
+**Payloads:**
+- `course.requested`: `{ topic, topicNorm, promptVersion, constraints: { modules: [3,6], lessonsPerModule: [3,5] }, preferredProvider }`
+- `course.outlined`: `{ status: OK|FAILED, outline: { title, description, modules: [{ position, title, objectives[], videoQuery, lessons: [{ position, title }] }] }, usage, error? }`. When the API handles this event, it resolves videos: for each module it looks up `video_cache` by the normalised `videoQuery`, and on a miss runs one YouTube search and stores the result. The lookup runs outside the outline transaction, and a failure there never blocks lesson fan-out.
+- `lesson.requested`: `{ lessonId, courseTitle, moduleTitle, moduleObjectives[], lessonTitle, siblingLessonTitles[], promptVersion, isRegeneration, revision }`
+- `lesson.completed`: `{ lessonId, revision, status: SUCCEEDED|FAILED, content?, contentSchemaVersion, usage: { calls: [{ purpose, provider, model, promptTokens, completionTokens, latencyMs, outcome }] }, error?: { class, message } }`
+
+Lesson content (~10–30 KB) stays well under Kafka's default 1 MB message size.
+
+## Repo Layout
+
+```
+text-to-learn/
+├── contracts/                 # single source of truth, validated in CI
+│   ├── events/                #   JSON Schema per Kafka event + envelope
+│   ├── llm/                   #   course-outline.schema.json, lesson-content.schema.json
+│   └── examples/              #   golden fixtures used by api + worker tests
+├── api/                       # Spring Boot 3, Java 21, Gradle
+│   └── src/main/java/.../{course,enrollment,job,lesson,outbox,sse,ratelimit,auth,youtube,pdf,admin}
+│       src/main/resources/db/migration   # Flyway
+├── worker/                    # Go
+│   ├── cmd/worker/
+│   └── internal/{consumer,llm/{gemini,openaicompat,fake},validate,repair,
+│                 ratelimit,breaker,telemetry}
+├── web/                       # React + Vite + TS, minimal
+├── deploy/
+│   ├── compose/               # local dev: postgres, kafka (KRaft), redis, otel; same versions as prod
+│   ├── k8s/base + overlays/oci   # kustomize
+│   ├── terraform/oci/         # VCN, A1 instance, block volume, budget alert
+│   └── observability/         # prometheus rules, grafana dashboards JSON
+├── loadtest/k6/ + chaos/      # k6 scripts, kill-worker script
+├── docs/adr/                  # 001-kafka-kraft, 002-outbox, 003-api-owns-state,
+│                              # 004-groq-failover, 005-course-dedupe, 006-fake-provider
+└── .github/workflows/         # path filters: api.yml, worker.yml, web.yml, deploy.yml
+```
+
+Go validates schemas with `santhosh-tekuri/jsonschema` and Java with `networknt/json-schema-validator`. The Go Kafka client is **franz-go** (pure Go, no cgo, builds cleanly for arm64).
+
+**Deploy path:** Actions builds native arm64 images, pushes them to public GHCR, then a `deploy` job (main branch only, GitHub Environment with required approval) connects over SSH through the Cloudflare Tunnel and runs `kubectl apply -k`. The k3s API (6443) is never exposed. No Argo CD (~500 MB), and no self-hosted runner on the VM.
+
+## Measurable Outcomes (for resume)
+
+> **All performance benchmarks run against the `fake` LLM provider.** Free-tier Gemini and Groq rate limits (requests per minute) would otherwise cap throughput, and the numbers would measure the vendor's rate limiter rather than this system. The fake provider's latency distribution is set from recorded real-provider samples, with fixed failure, 429 and invalid-JSON rates. Every published number states the fake-provider config it ran under (latency distribution, failure rates, seed).
+
+- **Parallel vs sequential generation time** for an N-lesson course: 1 worker with concurrency 1, compared with 2 workers × 12 partitions. Fake provider.
+- **p95 latency** of `POST /courses` and `GET /courses/{id}` under a k6 load test run off-box (laptop or Actions runner, never on the VM). Fake provider.
+- **Zero lost jobs:** `kill -9` a worker pod every 30s during a 200-course run with the fake provider at a 5% failure rate. Every job reaches a terminal state within 15 minutes, and lesson counts match. Automated in `chaos/` and run in CI from milestone 3.
+- **Dedupe (cache) hit rate and tokens saved per 100 requests**, priced at paid list prices from `model_prices`. A "hit" is a `POST /courses` that resolves to an existing course (ready or in-flight) through the topic-hash unique constraint, with no new LLM calls. **The rate depends on the topic mix and on how loose normalisation is**: lexical normalisation only merges near-identical wordings, and in-flight joins count as hits. The load test therefore draws topics from a stated distribution (Zipf over 50 topics, with wording variants) and reports that distribution next to the number.
+- **JSON validity** on first try vs after repair, reported **separately for syntax and semantic checks** and per provider. This is measured from real Gemini and Groq calls logged in `llm_calls`, because it is a property of the models, not of throughput. It is the only metric not taken from the fake provider.
+- **Failover:** with Gemini forced to fail (fault injection in the adapter), share of lessons completed via Groq, plus the added latency.
+
+## Milestones
+
+0. **Skeleton (½ day):** monorepo, `deploy/compose` (Postgres, Kafka KRaft, Redis), `contracts/` schemas with fixtures, CI running lint and tests for api and worker.
+1. **Thin end to end, sync:** Flyway schema (including courses, enrollments and topic-hash dedupe), `POST /courses`, Auth0 resource server. **The LLM client lives in Go from day one**: the API calls the worker over internal HTTP synchronously. Gemini adapter with structured output, plus the **fake adapter** switched by config.
+2. **Async:** Kafka consumer groups, transactional outbox relay, job and lesson state machines, `course.outlined` step, `lesson_id` keying, SSE with snapshot on connect and 15s keep-alive, `GET /jobs/{id}`.
+3. **Reliability:** validation and repair pipeline, retries with jitter, global per-provider limiter, a circuit breaker per provider, **Groq adapter and Gemini → Groq failover**, DLQ + replay, sweeper, graceful shutdown. Kill-worker chaos test running in CI.
+4. **Cost controls:** dedupe hit metrics, per-user bucket + daily quota (Bucket4j on Redis), `llm_calls` accounting, equivalent-cost report.
+5. **Deploy (before the UI):** Terraform + k3s + Cloudflare Tunnel + CI/CD + Prometheus/Grafana/OTel. This exposes arm64 and memory problems early, and observability exists before the numbers are needed.
+6. **Product surface + numbers:** minimal React UI, YouTube (one search per module, cached in Postgres), PDF export, k6 run against the fake provider, README with architecture diagram and measured results.
+
+## Stretch
+
+Hinglish text-to-speech, per-user course forks and versioning UI, semantic search over lessons with pgvector (could also give semantic course dedupe: "Intro to Python" ≈ "Python basics").
+
+## Zero-Cost Hosting
+
+The whole project runs at ₹0 if every account stays on a free-only plan.
+
+| Part | Where | Free limit / risk / mitigation |
+|---|---|---|
+| React frontend | Vercel Hobby | No card. Non-commercial use only. API CORS allows only the Vercel domain. |
+| Public HTTPS for API | Cloudflare Tunnel (free) | No domain purchase, no open ports. Cloudflare's idle timeout is covered by the 15s SSE keep-alive. |
+| API, Go workers, Kafka (KRaft, 1 broker), Postgres, Redis | OCI Always Free, one Ampere A1 VM running k3s | Plan assumes 2 OCPU / 12 GB RAM and 200 GB block storage (boot volume included). **Verify the current A1 allowance in the OCI console before sizing Terraform; the figure is not confirmed.** Charge risks: upgrading to Pay As You Go; Terraform creating a non-A1 shape or an OCI Load Balancer; installing the OCI cloud-controller-manager (turns `LoadBalancer` Services into paid LBs). |
+| LLM (primary) | Gemini API via Google AI Studio | Free tier. The key's GCP project has **no billing account linked**; linking one moves the key to paid tier. Free-tier prompts may be used for training, so no user PII in prompts. |
+| LLM (failover) | Groq | Free tier, no card. OpenAI-compatible API. Check the current per-model free limits. |
+| Videos | YouTube Data API v3 | 10,000 units/day; `search.list` costs 100. One search per module, cached in Postgres `video_cache`. On `quotaExceeded`, render a YouTube search link instead. No billing, so no charge risk. |
+| Auth | Auth0 free plan | No card. |
+| Container registry | GHCR, public images | Public images are free. Private packages have a small storage quota. |
+| CI/CD | GitHub Actions, public repo | Free minutes and free native arm64 runners for public repos. No self-hosted runner on the VM: fork PRs could run code there. |
+
+### Resource Budget (2 OCPU / 12 GB, arm64; verify allowance in console)
+
+| Component | Replicas | Memory request = limit | CPU request | Key settings |
+|---|---|---|---|---|
+| OS + k3s (server, containerd, CoreDNS, Traefik, metrics-server) | – | ~1.5 GB reserved | 300m | `--kube-reserved`, `--system-reserved` |
+| Kafka (KRaft, 1 broker) | 1 | 1.5 GB | 300m | `KAFKA_HEAP_OPTS=-Xms512m -Xmx768m`; RF=1, `min.insync.replicas=1` |
+| PostgreSQL 16 | 1 | 1 GB | 250m | `shared_buffers=256MB`, `work_mem=8MB`, `max_connections=50` |
+| Redis 7 | 1 | 384 MB | 50m | `maxmemory 256mb`, `volatile-lru` (only TTL'd keys can be evicted) |
+| API (Spring Boot, Java 21) | 1 | 1 GB | 300m | `-XX:MaxRAMPercentage=65`, virtual threads, startupProbe 60s |
+| Worker (Go) | 2 | 256 MB each | 100m each | `GOMEMLIMIT=200MiB` |
+| Prometheus | 1 | 768 MB | 150m | 7-day retention, 30s scrape |
+| Grafana | 1 | 256 MB | 50m | |
+| OTel Collector + Tempo | 1+1 | 256 MB + 512 MB | 100m | Tempo on local disk, 3-day retention |
+| **Total** | | **≈ 7.9 GB** | **≈ 1.75 cores** | ≈ 4 GB left for page cache and spikes |
+
+Every pod sets a memory request equal to its limit and no CPU limit (to avoid CFS throttling). All PersistentVolumes go on the block volume through `local-path`. All images are multi-arch with arm64.
+
+**Guardrails:**
+- Never upgrade OCI to Pay As You Go.
+- Set an OCI budget alert at ₹1.
+- Terraform pins `VM.Standard.A1.Flex`, and a CI check rejects any other shape.
+- No OCI Load Balancer and no cloud-controller-manager.
+- The Gemini key's GCP project has no billing account.
+- Every pod has a memory limit.
+- Nightly `pg_dump` to OCI Object Storage (free tier).
+- The VM can be rebuilt from Terraform + cloud-init in under 30 minutes.
+
+**Idle reclaim (verify in console):** my understanding of Oracle's policy is that an Always Free VM is reclaimed as idle only if CPU, network and memory (A1) all stay under 20% at the 95th percentile for 7 days. This stack holds about 65% of memory, which would rule that out. **This is not confirmed: check the current policy in the OCI docs or console.** Either way, the defence is fast rebuild plus backups, not artificial load.
+
+## Cut List (if time is short)
+
+Cut from the top:
+1. Stretch items.
+2. Server-side PDF: replace with print CSS and the browser's "Save as PDF".
+3. YouTube API: have the LLM return a search query and render a `youtube.com/results?search_query=` link.
+4. Tempo/tracing backend: keep OTel instrumentation and export to collector logs. Metrics only in Grafana.
+5. Terraform: replace with a documented cloud-init script. Keep k3s.
+6. Auth0: replace with a dev-issued JWT signed by the API. Per-user limits still work.
+7. Frontend polish beyond the three screens.
+
+**Never cut:**
+- Transactional outbox
+- API-owned state machine with conditional updates
+- Idempotent consumers
+- Course dedupe with enrollments
+- Retries + DLQ + replay
+- Sweeper
+- Gemini → Groq failover with circuit breakers
+- Fake LLM provider
+- Kill-worker chaos test
+- Prometheus metrics
+- k6 run
+- ADRs
+
+## Review Status
+
+Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
+
+## Changelog
+
+**2026-11-29: review folded in**
+
+| Change | Why |
+|---|---|
+| Failover provider: OpenAI → **Groq** (OpenAI-compatible adapter); a circuit breaker per provider; small adapter interface for a third provider | OpenAI has no free tier, so it broke ₹0. A second Gemini model would fail in the same outage, so it would not demonstrate provider failover. |
+| **Fake LLM provider required**, switched by config, with tunable latency and failure, 429 and invalid-JSON rates; all benchmarks run on it | Free-tier RPM limits cap real throughput. Without it, the numbers would measure the vendor's rate limiter, not this system. |
+| Broker fixed as **Kafka KRaft, single broker** (Redpanda rejected) | The project should exercise real consumer groups, partition assignment and rebalancing. |
+| **Course sharing:** courses deduplicated by `topic_hash` (unique with `prompt_version`), new `enrollments` table, no `owner_id` on courses, Redis outline cache removed | A unique constraint gives atomic dedupe and handles concurrent identical requests. `prompt_version` stops prompt changes from serving stale courses. The cache-hit metric now means dedupe rate and depends on the topic mix and normalisation, so that is documented. |
+| **Transactional outbox** for job creation | Writing the DB and then Kafka separately could lose jobs, which would make "zero lost jobs" impossible to claim. |
+| `lesson.requested` keyed by **lesson_id** (12 partitions) | Keying by course_id would put a course's lessons on one partition and serialise them. |
+| Added `course.outlined` topic and outline step | The plan never said who generates the outline or how lessons get created. |
+| API is the **sole writer of state**; explicit job and lesson state machines; conditional updates; sweeper; cancel endpoint | Gives one owner for the schema and transitions, safe redelivery, and recovery of stuck lessons. |
+| Retries with jitter, global per-provider limiter, validation and repair pipeline (at most 3 LLM calls), manual offset commit, graceful shutdown | Turns "retries and DLQ" into a defined policy that protects free-tier quotas. |
+| DLQ headers, `lesson.completed` FAILED path, `PARTIAL` job status, replay endpoint, DLQ alert | DLQ records are now actionable, and jobs still finish when lessons fail. |
+| **YouTube: one search per module, cached in Postgres**, done by the API | One search per lesson would use up the daily quota in about 3 courses. Redis may evict, so the cache lives in Postgres. The API owns that table, so the lookup sits in the API and the workers stay LLM-only. |
+| **Cloudflare Tunnel** for HTTPS, **15s SSE keep-alive** | The HTTPS Vercel page cannot call an HTTP API (mixed content). The tunnel avoids buying a domain. The keep-alive covers Cloudflare's idle timeout. |
+| **SSE snapshot on connect**, fetch-based client with bearer auth, Redis pub/sub fan-out | Makes reconnects stateless, fixes `EventSource`'s missing auth header, and works with multiple API replicas. |
+| **`contracts/` folder** for shared JSON Schemas | Stops the LLM and event schemas drifting between Java, Go and the web app. |
+| **LLM code in Go from milestone 1** (API calls the worker over HTTP synchronously) | The original M1 Java LLM call would have been rewritten in Go in M2. |
+| **Deployment moved before the UI** (M5 vs M6), plus a new M0 skeleton | Surfaces arm64 and memory problems early, and observability exists before the numbers are needed. |
+| Added resource budget table, Groq/Auth0/GHCR/Tunnel rows, charge-risk notes, revised guardrails | Answers the brief's memory-fit and charge-risk questions with specifics. |
+| "Keep the VM busy" guardrail dropped; idle-reclaim rule and 2 OCPU / 12 GB figure marked **verify in console** | Neither is confirmed. Artificial load is fragile; fast rebuild plus backups is the real defence. |
+| Measurable outcomes rewritten: fake-provider configs stated, Zipf topic mix for dedupe rate, syntax vs semantic validity, failover metric, defined chaos test | Makes every number reproducible and honest about what it measures. |
+| Core APIs: added `GET /jobs/{id}`, cancel, `GET /courses`, DLQ replay; regenerate made async; `POST /courses` returns `deduplicated` | Fills gaps found while defining the state machines and course sharing. |
+| "Brief for Claude Code" replaced by "Review Status" | The brief has been answered. The original text is preserved in `PLAN-REVIEW.md`. |
