@@ -33,7 +33,7 @@ A user enters a topic and gets a structured course: 3–6 modules, 3–5 lessons
 | Adapter | Role | Notes |
 |---|---|---|
 | `gemini` | Primary | Google AI Studio key from a GCP project with **no billing account**. Uses structured output (`responseMimeType: application/json` + `responseSchema`). **Model is configurable (`GEMINI_MODEL`), defaulting to Flash-Lite** (`gemini-flash-lite-latest`, Google's moving alias), the only free-tier Gemini tier with room for real use; see [Free-tier budget](#free-tier-budget). Each call records the `modelVersion` that answered, so the alias never hides which model produced a result. |
-| `openaicompat` → **Groq** | Failover | Free tier, OpenAI-compatible API. Choose the model from Groq's current free-tier list. Uses JSON or structured-output mode where the model supports it; the validator runs regardless. A second provider survives a Gemini outage, which a second Gemini model would not. |
+| `openaicompat` → **Groq** | Failover | Free tier, OpenAI-compatible API. Configured with an **ordered model list** (`gpt-oss-120b`, `gpt-oss-20b`, `qwen3.8-27b`). Groq's limits are per model, so each model has its own limiter bucket and the adapter moves to the next model when one is exhausted. Uses JSON or structured-output mode where the model supports it; the validator runs regardless. A second provider survives a Gemini outage, which a second Gemini model would not. |
 | `fake` | Tests and all benchmarks | Selected by config. Tunable latency (fixed, normal, or replay of recorded samples), failure rate, 429 rate, invalid-JSON rate and semantic-error rate. Deterministic with a seed. |
 
 The worker has **one circuit breaker per provider** (`sony/gobreaker`). When Gemini's breaker is open, traffic goes to Groq. Exhausting a daily quota opens that provider's breaker until the quota resets. The adapter interface is small (`GenerateOutline`, `GenerateLesson`, `Repair`), so a third provider is one new adapter plus config.
@@ -48,7 +48,15 @@ The worker has **one circuit breaker per provider** (`sony/gobreaker`). When Gem
 | Flash | ~5 | ~20 | Not viable: one typical course uses 80% of a day |
 | Pro | – | – (not usable on the free tier) | None |
 
-Groq stays the failover; check its current per-model free limits in the Groq console before sizing anything on it. When Gemini's daily quota runs out, its breaker opens and Groq carries the rest of the day.
+Groq stays the failover. When Gemini's daily quota runs out, its breaker opens and Groq carries the rest of the day. Its limits were **verified in the Groq console on 2026-11-29** and apply **per model**:
+
+| Groq model (free tier) | RPM | Requests/day | Tokens/min | Tokens/day |
+|---|---|---|---|---|
+| `gpt-oss-120b` | 30 | 1,000 | 8,000 | 200,000 |
+| `gpt-oss-20b` | 30 | 1,000 | 8,000 | 200,000 |
+| `qwen3.8-27b` | 30 | 1,000 | 8,000 | 200,000 |
+
+**On Groq the token limits bind, not the request limits.** That changes the limiter design: Groq's buckets count tokens (TPM and TPD) as well as requests, keyed by model.
 
 **Calls per course.** A course is 1 outline call plus 1 call per lesson. The shape is 3–6 modules × 3–5 lessons, so 9–30 lessons and **10–31 calls**; a typical course (3 modules × 5 lessons, as the fake provider produces) is **16 calls**. From Milestone 3, repair can raise a lesson to 3 calls; assume about 10% overhead (typical ≈ 18 calls), with a worst case of 91.
 
@@ -58,7 +66,19 @@ Groq stays the failover; check its current per-model free limits in the Groq con
 - With Flash (~5 RPM), the same course would take at least ~3.2 min.
 - **Milestone 1 caveat:** the synchronous path has no rate limiter or retries (both arrive in Milestone 3). With `LESSON_CONCURRENCY=4`, a 16-call course bursts past 15 RPM, and a 429 fails the course. Run real-provider M1 demos with `LESSON_CONCURRENCY=1`: sequential calls at a typical 3–6 s latency stay near or under the limit. Benchmarks are unaffected because they use the fake provider.
 
+**Tokens per call (assumption until `llm_calls` has real data).** Input is about 1.5–2k tokens: the prompt plus the derived lesson schema (3.7–5.7 KB). Output is about 1.5–2.5k tokens for a full lesson (several KB of JSON: blocks plus 3–5 MCQs). The `gpt-oss` models also spend reasoning tokens, which count toward TPM. Planning figures: **~4,000 tokens per lesson call, ~2,000 per outline**, so a typical 16-call course is **~62,000 tokens** (a 31-call course ~122,000). Replace these with medians from `llm_calls` once real calls are logged (M4).
+
 **Daily capacity (Flash-Lite, ~500 requests/day).** About **31 typical courses a day** (≈ 28 with repair overhead), or 16 of the largest. The per-user limit of 5 new generations a day means **about 6 active users can use up the whole Gemini day**; after that Groq carries the load (or, if Groq's quota also runs out, every breaker is open and requests fail as terminal). Dedupe is what stretches this: joins cost no calls.
+
+**Failover estimates (Groq, per-model limits above, ~4k tokens per lesson call).**
+- **Per model:** 8,000 TPM allows about **2 lesson calls a minute**, far below the 30 RPM. A typical course takes **~8 min** on one model. 200,000 TPD is about 50 lesson calls, so **~3 typical courses a day per model**. The 1,000 RPD never binds.
+- **All three models, rotated** (independent quotas): ~6 lesson calls a minute, so **~2.5–3 min per typical course**, and ~600,000 tokens a day, so **~9–10 typical courses a day** (about 5 of the largest).
+- **Combined daily ceiling:** about 31 (Gemini Flash-Lite) + 9–10 (Groq) ≈ **40 typical courses a day**. With the 5-per-user limit, about 8 active users can use up both providers.
+- **Failover latency:** a course that fails over mid-generation slows from ≥ ~4 s per lesson (Gemini, RPM-bound) to ~10 s per lesson with all three Groq models (~30 s on one model). The M3 failover metric should report this.
+- **Ways to stretch Groq:**
+  - Set `max_completion_tokens` (about 3,000 per lesson) so a limiter reservation is bounded and reconciled with actual usage afterwards.
+  - Use low reasoning effort on `gpt-oss` where Groq supports it (verify).
+  - Use Groq for lessons only while Gemini's outline quota lasts.
 
 **Demo-seeding estimate.** Seed the demo topics ahead of time so visitors mostly hit dedupe:
 - 20 seed topics × ~16–18 calls ≈ 320–360 requests: **~22–25 min** at 15 RPM, using **64–72% of one day's quota**.
@@ -141,7 +161,7 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 
 ### Retries, backpressure, validation
 - Errors are either **retryable** (timeout, 5xx, 429, invalid JSON) or **terminal** (400, safety block, still invalid after repair, every provider's breaker open, unknown event `schemaVersion`).
-- Workers take a token from a **global per-provider rate limiter in Redis** before each call, sized to that provider's free-tier RPM, and honour `Retry-After`. The per-user bucket at the API handles fairness; the global limiter protects quotas.
+- Workers take a token from a **global per-provider rate limiter in Redis** before each call, and honour `Retry-After`. Buckets are sized from the [Free-tier budget](#free-tier-budget): RPM and requests/day for Gemini; for Groq, **per model**, requests plus tokens per minute and per day. Token buckets reserve the call's `max_completion_tokens` plus the estimated input up front, then refund the difference from the reported usage. The per-user bucket at the API handles fairness; the global limiter protects quotas.
 - In-process retry: at most 3 attempts with 2s/4s/8s backoff and full jitter, then failover to the next provider, then DLQ.
 - **Validation pipeline, at most 3 LLM calls per lesson:**
   1. Structured output mode.
@@ -417,7 +437,7 @@ The whole project runs at ₹0 if every account stays on a free-only plan.
 | Public HTTPS for API | Cloudflare Tunnel (free) | No domain purchase, no open ports. Cloudflare's idle timeout is covered by the 15s SSE keep-alive. |
 | API, Go workers, Kafka (KRaft, 1 broker), Postgres, Redis | OCI Always Free, one Ampere A1 VM running k3s | Plan assumes 2 OCPU / 12 GB RAM and 200 GB block storage (boot volume included). **Verify the current A1 allowance in the OCI console before sizing Terraform; the figure is not confirmed.** Charge risks: upgrading to Pay As You Go; Terraform creating a non-A1 shape or an OCI Load Balancer; installing the OCI cloud-controller-manager (turns `LoadBalancer` Services into paid LBs). |
 | LLM (primary) | Gemini API via Google AI Studio | Free tier, **Flash-Lite by default** (about 15 RPM / 500 requests a day; Flash about 5 RPM / 20 a day; Pro not on the free tier: verify on the AI Studio rate limit page). See [Free-tier budget](#free-tier-budget). The key's GCP project has **no billing account linked**; linking one moves the key to paid tier. Free-tier prompts may be used for training, so no user PII in prompts. |
-| LLM (failover) | Groq | Free tier, no card. OpenAI-compatible API. Check the current per-model free limits. |
+| LLM (failover) | Groq | Free tier, no card. OpenAI-compatible API. `gpt-oss-120b`, `gpt-oss-20b` and `qwen3.8-27b` each allow 30 RPM, 1,000 RPD, 8,000 TPM and 200,000 TPD, per model (verified in the Groq console, 2026-11-29). See [Free-tier budget](#free-tier-budget). |
 | Videos | YouTube Data API v3 | 10,000 units/day; `search.list` costs 100. One search per module, cached in Postgres `video_cache`. On `quotaExceeded`, render a YouTube search link instead. No billing, so no charge risk. |
 | Auth | Auth0 free plan | No card. |
 | Container registry | GHCR, public images | Public images are free. Private packages have a small storage quota. |
@@ -489,7 +509,8 @@ Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full re
 |---|---|
 | Primary Gemini model is **configurable (`GEMINI_MODEL`), defaulting to Flash-Lite** (`gemini-flash-lite-latest`); the worker records each response's `modelVersion` | The plan assumed a usable generic free tier. Recent reports put Flash at about 5 RPM / 20 requests a day and Flash-Lite at about 15 RPM / 500, with Pro unavailable on the free tier. Only Flash-Lite can generate more than one course a day. Sources disagree on version IDs, so the default is Google's moving alias rather than a pinned version that might not exist. |
 | New **Free-tier budget** section: calls per course, generation-time, daily-capacity and demo-seeding estimates, all marked "verify on the AI Studio rate limit page" | The plan had no generation-time or seeding estimates. At ~15 RPM, the rate limit (≥ ~4 s per call), not latency, sets the time per course, and about 31 typical courses a day is the ceiling. |
-| Groq stays the failover; its limits are still to be checked in its console | A second Gemini model would not add an independent quota or survive a Gemini outage. |
+| Groq stays the failover, configured with a **model list** (`gpt-oss-120b`, `gpt-oss-20b`, `qwen3.8-27b`) whose console-verified per-model limits are 30 RPM, 1,000 RPD, 8,000 TPM and 200,000 TPD | A second Gemini model would not add an independent quota or survive a Gemini outage. Per-model limits make a model list worth about three times one model. |
+| Groq limiter buckets count **tokens per minute and per day, per model**; failover estimates added (~2.5–3 min and ~9–10 typical courses a day across the three models, at an assumed ~4k tokens per lesson call) | At ~4k tokens per call, 8,000 TPM allows ~2 calls a minute, so an RPM-only limiter would let Groq hit its token limits and fail with 429s. |
 | Milestone 1 real-provider runs use `LESSON_CONCURRENCY=1` | M1 has no limiter or retries, so a parallel burst of a typical 16-call course exceeds ~15 RPM and fails on a 429. |
 
 **2026-11-29: Milestone 1 part B findings folded in**
