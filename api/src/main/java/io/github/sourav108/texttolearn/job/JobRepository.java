@@ -1,5 +1,6 @@
 package io.github.sourav108.texttolearn.job;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -56,6 +57,68 @@ public class JobRepository {
         == 1;
   }
 
+  /**
+   * QUEUED → OUTLINING for jobs whose {@code course.requested} the relay just published. Jobs that
+   * have already moved on are left alone.
+   */
+  public int markOutlining(List<UUID> jobIds) {
+    if (jobIds.isEmpty()) {
+      return 0;
+    }
+    return jdbc.sql(
+            """
+            UPDATE jobs SET status = 'OUTLINING', started_at = COALESCE(started_at, now())
+            WHERE id IN (:ids) AND status = 'QUEUED'
+            """)
+        .param("ids", jobIds)
+        .update();
+  }
+
+  /**
+   * QUEUED or OUTLINING → GENERATING when the outline of this course's job arrives, with the number
+   * of lessons it fans out. QUEUED is accepted because the outline can arrive before the relay's
+   * transaction marking OUTLINING commits.
+   *
+   * @return false for a duplicate or stale event (job already past outlining, or not this course's)
+   */
+  public boolean startGenerating(UUID jobId, UUID courseId, int totalLessons) {
+    return jdbc.sql(
+                """
+                UPDATE jobs SET status = 'GENERATING', total_lessons = :total,
+                                started_at = COALESCE(started_at, now())
+                WHERE id = :id AND course_id = :course AND kind = 'COURSE'
+                  AND status IN ('QUEUED', 'OUTLINING')
+                """)
+            .param("id", jobId)
+            .param("course", courseId)
+            .param("total", totalLessons)
+            .update()
+        == 1;
+  }
+
+  /**
+   * QUEUED or OUTLINING → FAILED when this course's outline step failed.
+   *
+   * @return false for a duplicate or stale event
+   */
+  public boolean failOutline(UUID jobId, UUID courseId, String error) {
+    return jdbc.sql(
+                """
+                UPDATE jobs SET status = 'FAILED', error = :error, finished_at = now()
+                WHERE id = :id AND course_id = :course AND kind = 'COURSE'
+                  AND status IN ('QUEUED', 'OUTLINING')
+                """)
+            .param("id", jobId)
+            .param("course", courseId)
+            .param("error", truncate(error))
+            .update()
+        == 1;
+  }
+
+  private static String truncate(String error) {
+    return error.length() <= MAX_ERROR_LENGTH ? error : error.substring(0, MAX_ERROR_LENGTH);
+  }
+
   /** GENERATING → COMPLETED, with every lesson done. */
   public boolean complete(UUID jobId, int lessons) {
     return jdbc.sql(
@@ -70,14 +133,13 @@ public class JobRepository {
         == 1;
   }
 
-  /** QUEUED or GENERATING → FAILED. */
+  /** QUEUED, OUTLINING or GENERATING → FAILED. */
   public boolean fail(UUID jobId, String error) {
-    String message =
-        error.length() <= MAX_ERROR_LENGTH ? error : error.substring(0, MAX_ERROR_LENGTH);
+    String message = truncate(error);
     return jdbc.sql(
                 """
                 UPDATE jobs SET status = 'FAILED', error = :error, finished_at = now()
-                WHERE id = :id AND status IN ('QUEUED', 'GENERATING')
+                WHERE id = :id AND status IN ('QUEUED', 'OUTLINING', 'GENERATING')
                 """)
             .param("id", jobId)
             .param("error", message)
