@@ -1,4 +1,4 @@
-package dev.texttolearn.api;
+package io.github.sourav108.texttolearn;
 
 import static org.assertj.core.api.Assertions.assertThat;
 

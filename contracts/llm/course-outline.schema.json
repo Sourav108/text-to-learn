@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://text-to-learn.example/contracts/llm/course-outline.schema.json",
+  "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/llm/course-outline.schema.json",
   "title": "Course outline (LLM output)",
   "description": "What the model must return for an outline request. Self-contained (no $ref) so it can be adapted into provider structured-output schemas. Module and lesson positions are their array order.",
   "type": "object",

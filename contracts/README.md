@@ -11,7 +11,7 @@ The single source of truth for data that crosses a service boundary. Java (`api/
 | `events/<topic>.schema.json` | One schema per Kafka topic: `course.requested`, `course.outlined`, `lesson.requested`, `lesson.completed` |
 | `examples/<dir>/<name>.{valid,invalid}.json` | One fixture that must pass and one that must fail, for each schema |
 
-All schemas use JSON Schema draft 2020-12. Their `$id`s sit under `https://text-to-learn.example/`, a reserved, non-resolvable domain: the `$id`s are identifiers, not URLs to fetch.
+All schemas use JSON Schema draft 2020-12. Their `$id`s are the files' GitHub URLs on `main` (`https://github.com/Sourav108/text-to-learn/blob/main/contracts/...`). Open one in a browser to read the schema. Validators never fetch them: every schema is loaded from disk, and the `$id`s only resolve `$ref`s between files.
 
 The LLM schemas are self-contained (no `$ref`), so they can be adapted into each provider's structured-output schema format.
 

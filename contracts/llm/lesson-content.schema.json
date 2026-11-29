@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://text-to-learn.example/contracts/llm/lesson-content.schema.json",
+  "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/llm/lesson-content.schema.json",
   "title": "Lesson content (LLM output)",
   "description": "What the model must return for a lesson request. Self-contained (no $ref) so it can be adapted into provider structured-output schemas. Rules JSON Schema cannot express (e.g. no duplicate MCQ options) are semantic checks in the worker.",
   "type": "object",

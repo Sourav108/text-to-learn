@@ -1,13 +1,13 @@
-package dev.texttolearn.api;
+package io.github.sourav108.texttolearn;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 
 /** Entry point for the Text-to-Learn API service. */
 @SpringBootApplication
-public class ApiApplication {
+public class TextToLearnApplication {
 
   public static void main(String[] args) {
-    SpringApplication.run(ApiApplication.class, args);
+    SpringApplication.run(TextToLearnApplication.class, args);
   }
 }

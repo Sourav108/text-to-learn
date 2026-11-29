@@ -6,7 +6,7 @@ plugins {
     id("com.diffplug.spotless") version "8.12.0"
 }
 
-group = "dev.texttolearn"
+group = "io.github.sourav108"
 version = "0.0.1-SNAPSHOT"
 
 java {

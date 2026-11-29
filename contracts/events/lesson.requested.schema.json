@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://text-to-learn.example/contracts/events/lesson.requested.schema.json",
+  "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/events/lesson.requested.schema.json",
   "title": "lesson.requested",
   "description": "API (outbox) -> worker. Key: lessonId (spreads one course's lessons across partitions).",
   "allOf": [{ "$ref": "envelope.schema.json" }],

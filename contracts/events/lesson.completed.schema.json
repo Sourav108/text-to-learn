@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://text-to-learn.example/contracts/events/lesson.completed.schema.json",
+  "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/events/lesson.completed.schema.json",
   "title": "lesson.completed",
   "description": "Worker -> API. Key: courseId (keeps progress in order per course). `content` is required when SUCCEEDED, `error` when FAILED.",
   "allOf": [{ "$ref": "envelope.schema.json" }],
