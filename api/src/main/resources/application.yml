@@ -33,6 +33,10 @@ ttl:
     lessons-per-module:
       min: 3
       max: 5
+  idempotency:
+    ttl: PT24H               # a key can be replayed (or must not be reused) for 24 hours
+    cleanup-interval: PT1H   # ISO-8601: also read by @Scheduled
+    cleanup-batch-size: 1000
   generator:
     mode: stub   # stub until the worker HTTP client lands (Milestone 1 part B)
 

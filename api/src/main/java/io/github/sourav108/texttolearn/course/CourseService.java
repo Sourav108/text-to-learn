@@ -13,7 +13,6 @@ import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -36,6 +35,7 @@ public class CourseService {
   private final JobRepository jobs;
   private final CourseGenerator generator;
   private final GenerationProperties generation;
+  private final IdempotencyProperties idempotencyProps;
   private final TransactionTemplate tx;
 
   public CourseService(
@@ -45,6 +45,7 @@ public class CourseService {
       JobRepository jobs,
       CourseGenerator generator,
       GenerationProperties generation,
+      IdempotencyProperties idempotencyProps,
       TransactionTemplate tx) {
     this.courses = courses;
     this.enrollments = enrollments;
@@ -52,6 +53,7 @@ public class CourseService {
     this.jobs = jobs;
     this.generator = generator;
     this.generation = generation;
+    this.idempotencyProps = idempotencyProps;
     this.tx = tx;
   }
 
@@ -81,7 +83,7 @@ public class CourseService {
 
   private Optional<CourseRequestResult> replay(UUID userId, String key, byte[] requestHash) {
     return idempotency
-        .find(userId, key)
+        .find(userId, key, idempotencyProps.ttl())
         .map(entry -> {
           if (!entry.matches(requestHash)) {
             throw ApiException.unprocessable(
@@ -113,10 +115,8 @@ public class CourseService {
       }
     }
 
-    try {
-      idempotency.insert(userId, key, requestHash, decision.result());
-    } catch (DuplicateKeyException e) {
-      throw new KeyTakenConcurrently(e);
+    if (!idempotency.claim(userId, key, requestHash, decision.result(), idempotencyProps.ttl())) {
+      throw new KeyTakenConcurrently();
     }
     return decision;
   }
@@ -172,12 +172,12 @@ public class CourseService {
     }
   }
 
-  /** Signals that the idempotency insert lost a race; the transaction must roll back. */
+  /** Signals that the idempotency claim lost a race; the transaction must roll back. */
   private static final class KeyTakenConcurrently extends RuntimeException {
     private static final long serialVersionUID = 1L;
 
-    KeyTakenConcurrently(Throwable cause) {
-      super(cause);
+    KeyTakenConcurrently() {
+      super("Idempotency-Key claimed by a concurrent request", null, false, false);
     }
   }
 }
