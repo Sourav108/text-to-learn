@@ -1,0 +1,4 @@
+dropped additionalProperties at /
+dropped title at /
+dropped additionalProperties at /properties/modules/items
+dropped additionalProperties at /properties/modules/items/properties/lessons/items

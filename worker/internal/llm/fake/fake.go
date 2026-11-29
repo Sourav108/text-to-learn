@@ -1,0 +1,221 @@
+// Package fake is a deterministic, offline LLM provider for tests and all
+// benchmarks. Latency, failure rate and invalid-JSON rate are tunable; every
+// call's outcome is derived from (seed, purpose, request identity), so results
+// are reproducible regardless of call order or concurrency.
+package fake
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"math/rand/v2"
+	"time"
+
+	"github.com/Sourav108/text-to-learn/worker/internal/contracts"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm/prompt"
+)
+
+// Name is the provider name recorded in usage.
+const Name = "fake"
+
+// Config tunes the fake provider.
+type Config struct {
+	Seed uint64
+	// Latency is the mean delay per call; Jitter spreads it uniformly by ±Jitter.
+	Latency time.Duration
+	Jitter  time.Duration
+	// FailureRate is the probability [0,1] that a call fails like a provider outage.
+	FailureRate float64
+	// InvalidJSONRate is the probability [0,1] that a successful call returns truncated JSON.
+	InvalidJSONRate float64
+}
+
+// Provider implements llm.Provider without any network.
+type Provider struct {
+	cfg   Config
+	sleep func(context.Context, time.Duration) error
+}
+
+// New returns a fake provider.
+func New(cfg Config) *Provider {
+	return &Provider{cfg: cfg, sleep: sleepCtx}
+}
+
+// Name implements llm.Provider.
+func (p *Provider) Name() string { return Name }
+
+// GenerateOutline implements llm.Provider.
+func (p *Provider) GenerateOutline(ctx context.Context, req llm.OutlineRequest) (llm.Result, error) {
+	key := fmt.Sprintf("outline|%s|%d", req.TopicNorm, req.PromptVersion)
+	return p.call(ctx, llm.PurposeOutline, key, prompt.Outline(req), func(r *rand.Rand) any {
+		return outline(r, req)
+	})
+}
+
+// GenerateLesson implements llm.Provider.
+func (p *Provider) GenerateLesson(ctx context.Context, req llm.LessonRequest) (llm.Result, error) {
+	key := fmt.Sprintf("lesson|%s|%d|%d|%d", req.TopicNorm, req.PromptVersion, req.ModuleIndex, req.LessonIndex)
+	return p.call(ctx, llm.PurposeLesson, key, prompt.Lesson(req), func(r *rand.Rand) any {
+		return lesson(r, req.LessonTitle)
+	})
+}
+
+// Repair implements llm.Provider: it returns a freshly built valid document
+// for the contract (subject to the same failure and invalid-JSON rates).
+func (p *Provider) Repair(ctx context.Context, req llm.RepairRequest) (llm.Result, error) {
+	key := "repair|" + req.Key
+	return p.call(ctx, llm.PurposeRepair, key, prompt.Repair(req), func(r *rand.Rand) any {
+		if req.Contract == contracts.CourseOutline {
+			return outline(r, llm.OutlineRequest{Topic: "repaired course", Constraints: llm.Constraints{
+				Modules: llm.Range{Min: 3, Max: 3}, LessonsPerModule: llm.Range{Min: 3, Max: 3}}})
+		}
+		var orig struct {
+			Title string `json:"title"`
+		}
+		_ = json.Unmarshal(req.Original, &orig)
+		if orig.Title == "" {
+			orig.Title = "Repaired lesson"
+		}
+		return lesson(r, orig.Title)
+	})
+}
+
+func (p *Provider) call(ctx context.Context, purpose llm.Purpose, key, promptText string, build func(*rand.Rand) any) (llm.Result, error) {
+	r := p.rng(key)
+	delay := p.cfg.Latency
+	if p.cfg.Jitter > 0 {
+		delay += time.Duration((r.Float64()*2 - 1) * float64(p.cfg.Jitter))
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	start := time.Now()
+	if err := p.sleep(ctx, delay); err != nil {
+		return llm.Result{}, err
+	}
+
+	call := llm.Call{
+		Purpose:      purpose,
+		Provider:     Name,
+		Model:        "fake-1",
+		PromptTokens: len(promptText) / 4,
+		LatencyMs:    time.Since(start).Milliseconds(),
+		Outcome:      llm.OutcomeOK,
+	}
+	// Draw both rolls up front so one rate never shifts the other's sequence.
+	failRoll, invalidRoll := r.Float64(), r.Float64()
+	if failRoll < p.cfg.FailureRate {
+		call.Outcome = llm.OutcomeError
+		return llm.Result{}, &llm.Error{Outcome: llm.OutcomeError, Retryable: true, Msg: "fake: injected provider failure", Call: call}
+	}
+
+	raw, err := json.Marshal(build(r))
+	if err != nil {
+		return llm.Result{}, err
+	}
+	if invalidRoll < p.cfg.InvalidJSONRate {
+		raw = raw[:len(raw)/2]
+	}
+	call.CompletionTokens = len(raw) / 4
+	return llm.Result{Raw: raw, Call: call}, nil
+}
+
+func (p *Provider) rng(key string) *rand.Rand {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(key))
+	return rand.New(rand.NewPCG(p.cfg.Seed, h.Sum64())) //nolint:gosec // deterministic test data, not security
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func shorten(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-3]) + "..."
+}
+
+type outlineDoc struct {
+	Title       string      `json:"title"`
+	Description string      `json:"description"`
+	Modules     []moduleDoc `json:"modules"`
+}
+
+type moduleDoc struct {
+	Title      string      `json:"title"`
+	Objectives []string    `json:"objectives"`
+	VideoQuery string      `json:"videoQuery"`
+	Lessons    []lessonRef `json:"lessons"`
+}
+
+type lessonRef struct {
+	Title string `json:"title"`
+}
+
+func pick(r *rand.Rand, rg llm.Range, lo, hi int) int {
+	minN, maxN := max(rg.Min, lo), min(rg.Max, hi)
+	if maxN <= minN {
+		return minN
+	}
+	return minN + r.IntN(maxN-minN+1)
+}
+
+func outline(r *rand.Rand, req llm.OutlineRequest) outlineDoc {
+	topic := shorten(req.Topic, 60)
+	doc := outlineDoc{
+		Title:       "Introduction to " + topic,
+		Description: "A generated practice course about " + topic + ", produced by the fake provider.",
+	}
+	modules := pick(r, req.Constraints.Modules, 3, 6)
+	for m := 1; m <= modules; m++ {
+		mod := moduleDoc{
+			Title:      fmt.Sprintf("Module %d: %s, part %d", m, topic, m),
+			Objectives: []string{fmt.Sprintf("Explain part %d of %s", m, topic)},
+			VideoQuery: shorten(fmt.Sprintf("%s part %d", topic, m), 100),
+		}
+		lessons := pick(r, req.Constraints.LessonsPerModule, 3, 5)
+		for l := 1; l <= lessons; l++ {
+			mod.Lessons = append(mod.Lessons, lessonRef{Title: fmt.Sprintf("Lesson %d.%d: %s", m, l, topic)})
+		}
+		doc.Modules = append(doc.Modules, mod)
+	}
+	return doc
+}
+
+func lesson(r *rand.Rand, title string) map[string]any {
+	mcqs := make([]any, 0, 3)
+	for q := 1; q <= 3; q++ {
+		mcqs = append(mcqs, map[string]any{
+			"question":    fmt.Sprintf("Practice question %d for %q?", q, shorten(title, 80)),
+			"options":     []string{"First option", "Second option", "Third option", "Fourth option"},
+			"answerIndex": r.IntN(4),
+			"explanation": "This is the answer chosen by the fake provider.",
+		})
+	}
+	return map[string]any{
+		"title":      title,
+		"objectives": []string{"Understand the key idea of this lesson"},
+		"blocks": []any{
+			map[string]any{"type": "heading", "level": 2, "text": "Overview"},
+			map[string]any{"type": "paragraph", "text": "This lesson was generated by the fake provider for " + title + "."},
+			map[string]any{"type": "code", "language": "bash", "code": "echo \"hello from the fake provider\""},
+			map[string]any{"type": "list", "ordered": false, "items": []string{"Deterministic", "Offline", "Valid against the contract"}},
+		},
+		"mcqs": mcqs,
+	}
+}

@@ -1,0 +1,28 @@
+{
+  "error": {
+    "class": "INVALID_SYNTAX",
+    "message": "lesson 1.2: response is not valid JSON"
+  },
+  "usage": {
+    "calls": [
+      {
+        "purpose": "OUTLINE",
+        "provider": "fake",
+        "model": "fake-1",
+        "promptTokens": 120,
+        "completionTokens": 400,
+        "latencyMs": 50,
+        "outcome": "OK"
+      },
+      {
+        "purpose": "LESSON",
+        "provider": "fake",
+        "model": "fake-1",
+        "promptTokens": 120,
+        "completionTokens": 400,
+        "latencyMs": 50,
+        "outcome": "INVALID_SYNTAX"
+      }
+    ]
+  }
+}

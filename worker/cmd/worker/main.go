@@ -1,7 +1,8 @@
 // Command worker is the Text-to-Learn generation worker.
 //
-// Milestone 0: it only serves /healthz. Kafka consumers and LLM adapters
-// arrive in later milestones (see PLAN.md).
+// Milestone 1 serves POST /v1/generate, which the API calls synchronously to
+// generate a whole course with the configured LLM provider (fake or Gemini).
+// Kafka consumers replace this in Milestone 2 (see PLAN.md).
 package main
 
 import (
@@ -17,51 +18,100 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Sourav108/text-to-learn/worker/internal/health"
+	"github.com/Sourav108/text-to-learn/worker/internal/config"
+	"github.com/Sourav108/text-to-learn/worker/internal/contracts"
+	"github.com/Sourav108/text-to-learn/worker/internal/generate"
+	"github.com/Sourav108/text-to-learn/worker/internal/httpapi"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm/fake"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm/gemini"
 )
 
 const shutdownTimeout = 10 * time.Second
 
 func main() {
-	healthcheck := flag.Bool("healthcheck", false, "probe the local /healthz endpoint and exit 0 if healthy (for container healthchecks)")
+	healthcheck := flag.Bool("healthcheck", false, "probe the local /readyz endpoint and exit 0 if ready (for container healthchecks, which gate dependent services)")
 	flag.Parse()
 
-	port := envOr("PORT", "8081")
-
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	cfg, err := config.Load(os.Getenv)
 	if *healthcheck {
-		if err := probe(context.Background(), "http://127.0.0.1:"+port+"/healthz"); err != nil {
+		port := cfg.Port
+		if port == "" {
+			port = "8081"
+		}
+		if err := probe(context.Background(), "http://127.0.0.1:"+port+"/readyz"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
 	}
+	if err != nil {
+		logger.Error("invalid configuration", "err", err)
+		os.Exit(1)
+	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	handler, err := build(cfg, logger)
+	if err != nil {
+		logger.Error("startup failed", "err", err)
+		os.Exit(1)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
 	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", ":"+port)
+	ln, err := lc.Listen(ctx, "tcp", ":"+cfg.Port)
 	if err != nil {
 		logger.Error("listen failed", "err", err)
 		os.Exit(1)
 	}
-	if err := run(ctx, ln, logger); err != nil {
+	if err := run(ctx, ln, handler, cfg.WriteTimeout(), logger); err != nil {
 		logger.Error("worker stopped with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-// run serves HTTP on ln until ctx is cancelled, then shuts down gracefully.
-func run(ctx context.Context, ln net.Listener, logger *slog.Logger) error {
-	mux := http.NewServeMux()
-	mux.Handle("/healthz", health.Handler())
+// build loads the contracts and the provider, failing fast on either.
+func build(cfg config.Config, logger *slog.Logger) (http.Handler, error) {
+	set, err := contracts.Load(cfg.ContractsDir)
+	if err != nil {
+		return nil, err
+	}
+	var provider llm.Provider
+	switch cfg.Provider {
+	case config.ProviderGemini:
+		g, changes, err := gemini.New(gemini.Config{
+			APIKey: cfg.GeminiAPIKey, Model: cfg.GeminiModel, BaseURL: cfg.GeminiBaseURL,
+			Client: &http.Client{Timeout: cfg.GenerateTimeout},
+		}, set)
+		if err != nil {
+			return nil, err
+		}
+		for contract, list := range changes {
+			for _, c := range list {
+				logger.Info("provider schema differs from contract", "provider", gemini.Name, "contract", contract,
+					"path", c.Path, "keyword", c.Keyword, "action", c.Action, "detail", c.Detail)
+			}
+		}
+		provider = g
+	default:
+		provider = fake.New(fake.Config{
+			Seed: cfg.FakeSeed, Latency: cfg.FakeLatency, Jitter: cfg.FakeJitter,
+			FailureRate: cfg.FakeFailureRate, InvalidJSONRate: cfg.FakeInvalidJSONRate,
+		})
+	}
+	logger.Info("worker configured", "provider", provider.Name(), "contracts", cfg.ContractsDir,
+		"generateTimeout", cfg.GenerateTimeout, "lessonConcurrency", cfg.LessonConcurrency)
+	return httpapi.New(generate.New(provider, set, cfg.LessonConcurrency), set, cfg.GenerateTimeout, logger), nil
+}
 
+// run serves HTTP on ln until ctx is cancelled, then shuts down gracefully.
+func run(ctx context.Context, ln net.Listener, handler http.Handler, writeTimeout time.Duration, logger *slog.Logger) error {
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -105,11 +155,4 @@ func probe(ctx context.Context, url string) error {
 		return fmt.Errorf("healthcheck: status %d", resp.StatusCode)
 	}
 	return nil
-}
-
-func envOr(key, fallback string) string {
-	if v, ok := os.LookupEnv(key); ok && v != "" {
-		return v
-	}
-	return fallback
 }

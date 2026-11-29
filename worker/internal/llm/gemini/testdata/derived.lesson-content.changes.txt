@@ -1,0 +1,15 @@
+dropped additionalProperties at /
+dropped title at /
+rewritten oneOf at /properties/blocks/items: as anyOf (branches may overlap)
+dropped additionalProperties at /properties/blocks/items/oneOf/0
+rewritten enum at /properties/blocks/items/oneOf/0/properties/level: integer enum as range 2..3 (loosened)
+rewritten const at /properties/blocks/items/oneOf/0/properties/type: as a one-value enum
+dropped additionalProperties at /properties/blocks/items/oneOf/1
+rewritten const at /properties/blocks/items/oneOf/1/properties/type: as a one-value enum
+dropped additionalProperties at /properties/blocks/items/oneOf/2
+rewritten const at /properties/blocks/items/oneOf/2/properties/type: as a one-value enum
+dropped additionalProperties at /properties/blocks/items/oneOf/3
+rewritten const at /properties/blocks/items/oneOf/3/properties/type: as a one-value enum
+dropped additionalProperties at /properties/blocks/items/oneOf/4
+rewritten const at /properties/blocks/items/oneOf/4/properties/type: as a one-value enum
+dropped additionalProperties at /properties/mcqs/items

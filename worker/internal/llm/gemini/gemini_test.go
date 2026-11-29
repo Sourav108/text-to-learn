@@ -1,0 +1,228 @@
+package gemini
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Sourav108/text-to-learn/worker/internal/contracts"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm"
+)
+
+var update = flag.Bool("update", false, "rewrite golden files in testdata/")
+
+const contractsDir = "../../../../contracts"
+
+func set(t *testing.T) *contracts.Set {
+	t.Helper()
+	s, err := contracts.Load(contractsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// TestDerivedSchemaSnapshots pins exactly what Gemini is sent for each
+// contract and what was loosened. Regenerate with: go test ./internal/llm/gemini -update
+func TestDerivedSchemaSnapshots(t *testing.T) {
+	schemas, changes, err := DerivedSchemas(set(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{contracts.CourseOutline, contracts.LessonContent} {
+		stem := strings.TrimSuffix(filepath.Base(name), ".schema.json")
+		js, err := json.MarshalIndent(schemas[name], "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		for _, c := range changes[name] {
+			lines = append(lines, c.String())
+		}
+		golden(t, "derived."+stem+".schema.json", append(js, '\n'))
+		golden(t, "derived."+stem+".changes.txt", []byte(strings.Join(lines, "\n")+"\n"))
+	}
+}
+
+func golden(t *testing.T, file string, got []byte) {
+	t.Helper()
+	path := filepath.Join("testdata", file)
+	if *update {
+		if err := os.WriteFile(path, got, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path) //nolint:gosec // fixed testdata path
+	if err != nil {
+		t.Fatalf("%v (run with -update to create)", err)
+	}
+	if string(want) != string(got) {
+		t.Errorf("%s is out of date; run: go test ./internal/llm/gemini -update\n--- got ---\n%s", file, got)
+	}
+}
+
+func TestDerivedSchemasContainNothingGeminiRejects(t *testing.T) {
+	schemas, _, err := DerivedSchemas(set(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, s := range schemas {
+		js, _ := json.Marshal(s)
+		walk(s, func(node map[string]any) {
+			if _, hasEnum := node["enum"]; hasEnum && node["type"] == nil {
+				t.Errorf("%s: enum without a type: %v", name, node)
+			}
+		})
+		for _, banned := range []string{`"$schema"`, `"$id"`, `"oneOf"`, `"const"`, `"additionalProperties"`, `"if"`, `"type":"object"`, `"type":"string"`} {
+			if strings.Contains(string(js), banned) {
+				t.Errorf("%s: derived schema still contains %s", name, banned)
+			}
+		}
+	}
+}
+
+type capture struct {
+	path, key string
+	body      map[string]any
+}
+
+func server(t *testing.T, status int, reply string, got *capture) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.path = r.URL.Path
+		got.key = r.Header.Get("x-goog-api-key")
+		data, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(data, &got.body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(reply))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func provider(t *testing.T, url string) *Provider {
+	t.Helper()
+	p, _, err := New(Config{APIKey: "test-key", Model: "gemini-test", BaseURL: url}, set(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+const okReply = `{"candidates":[{"content":{"parts":[{"text":"{\"title\":"},{"text":"\"x\"}"}]},"finishReason":"STOP"}],
+	"usageMetadata":{"promptTokenCount":111,"candidatesTokenCount":222}}`
+
+func TestSendsStructuredOutputRequestAndParsesTheResponse(t *testing.T) {
+	var got capture
+	srv := server(t, 200, okReply, &got)
+	p := provider(t, srv.URL)
+
+	res, err := p.GenerateLesson(context.Background(), llm.LessonRequest{LessonTitle: "Consumer groups"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.path != "/v1beta/models/gemini-test:generateContent" || got.key != "test-key" {
+		t.Fatalf("path %q key %q", got.path, got.key)
+	}
+	cfg := got.body["generationConfig"].(map[string]any)
+	if cfg["responseMimeType"] != "application/json" {
+		t.Fatalf("mime %v", cfg["responseMimeType"])
+	}
+	rs := cfg["responseSchema"].(map[string]any)
+	if rs["type"] != "OBJECT" || rs["propertyOrdering"] == nil {
+		t.Fatalf("responseSchema not the derived lesson schema: %v", rs)
+	}
+	text := got.body["contents"].([]any)[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, `"Consumer groups"`) {
+		t.Fatalf("prompt missing lesson title: %s", text)
+	}
+	if string(res.Raw) != `{"title":"x"}` {
+		t.Fatalf("raw %s", res.Raw)
+	}
+	c := res.Call
+	if c.Provider != "gemini" || c.Model != "gemini-test" || c.Purpose != llm.PurposeLesson ||
+		c.PromptTokens != 111 || c.CompletionTokens != 222 || c.Outcome != llm.OutcomeOK {
+		t.Fatalf("call %+v", c)
+	}
+}
+
+func TestMapsFailures(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		reply     string
+		outcome   llm.Outcome
+		retryable bool
+	}{
+		{"rate limited", 429, `{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}`, llm.OutcomeRateLimited, true},
+		{"server error", 503, `{"error":{"code":503,"message":"overloaded","status":"UNAVAILABLE"}}`, llm.OutcomeError, true},
+		{"bad request", 400, `{"error":{"code":400,"message":"bad schema","status":"INVALID_ARGUMENT"}}`, llm.OutcomeError, false},
+		{"prompt blocked", 200, `{"promptFeedback":{"blockReason":"SAFETY"}}`, llm.OutcomeSafety, false},
+		{"response blocked", 200, `{"candidates":[{"content":{"parts":[]},"finishReason":"SAFETY"}]}`, llm.OutcomeSafety, false},
+		{"no candidates", 200, `{"candidates":[]}`, llm.OutcomeError, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got capture
+			p := provider(t, server(t, tc.status, tc.reply, &got).URL)
+			_, err := p.GenerateOutline(context.Background(), llm.OutlineRequest{Topic: "x"})
+			e, ok := llm.AsError(err)
+			if !ok {
+				t.Fatalf("want *llm.Error, got %v", err)
+			}
+			if e.Outcome != tc.outcome || e.Retryable != tc.retryable || e.Call.Outcome != tc.outcome {
+				t.Fatalf("got %+v", e)
+			}
+			if strings.Contains(e.Msg, "test-key") {
+				t.Fatal("API key leaked into the error message")
+			}
+		})
+	}
+}
+
+func TestRepairUsesTheContractsDerivedSchema(t *testing.T) {
+	var got capture
+	p := provider(t, server(t, 200, okReply, &got).URL)
+	if _, err := p.Repair(context.Background(), llm.RepairRequest{Contract: contracts.CourseOutline, Original: []byte(`{}`), Problems: []string{"/modules: missing"}}); err != nil {
+		t.Fatal(err)
+	}
+	rs := got.body["generationConfig"].(map[string]any)["responseSchema"].(map[string]any)
+	if _, ok := rs["properties"].(map[string]any)["modules"]; !ok {
+		t.Fatal("repair did not send the outline schema")
+	}
+	if _, err := p.Repair(context.Background(), llm.RepairRequest{Contract: "nope"}); err == nil {
+		t.Fatal("unknown contract accepted")
+	}
+}
+
+func TestNewRequiresKeyAndModel(t *testing.T) {
+	if _, _, err := New(Config{Model: "m"}, set(t)); err == nil {
+		t.Fatal("missing key accepted")
+	}
+	if _, _, err := New(Config{APIKey: "k"}, set(t)); err == nil {
+		t.Fatal("missing model accepted")
+	}
+}
+
+func walk(v any, visit func(map[string]any)) {
+	switch x := v.(type) {
+	case map[string]any:
+		visit(x)
+		for _, child := range x {
+			walk(child, visit)
+		}
+	case []any:
+		for _, child := range x {
+			walk(child, visit)
+		}
+	}
+}

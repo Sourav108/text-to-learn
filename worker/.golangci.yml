@@ -1,5 +1,10 @@
 version: "2"
 
+run:
+  # Lint the manual Gemini smoke test too (it only builds with -tags smoke).
+  build-tags:
+    - smoke
+
 linters:
   default: standard   # errcheck, govet, ineffassign, staticcheck, unused
   enable:

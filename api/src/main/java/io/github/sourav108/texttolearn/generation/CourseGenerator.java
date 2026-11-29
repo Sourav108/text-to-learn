@@ -1,8 +1,8 @@
 package io.github.sourav108.texttolearn.generation;
 
 /**
- * Produces a course. In Milestone 1 the API calls this synchronously; the real implementation is an
- * HTTP client for the Go worker (part B). Until then {@link StubCourseGenerator} is used.
+ * Produces a course. In Milestone 1 the API calls this synchronously. {@link WorkerCourseGenerator}
+ * calls the Go worker; {@link StubCourseGenerator} is an offline stand-in for tests.
  */
 public interface CourseGenerator {
 

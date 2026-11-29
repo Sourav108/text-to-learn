@@ -149,12 +149,12 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 ### Health probes
 - **API:**
   - Liveness probe: `/actuator/health/liveness` (process only).
-  - Readiness probe: `/actuator/health/readiness`, which includes Postgres and Redis.
+  - Readiness probe: `/actuator/health/readiness`, which includes Postgres, and Redis once the API uses it (Milestone 4, Bucket4j). Until then readiness is `readinessState` + `db`.
   - Never use plain `/actuator/health` for liveness: once Postgres is a dependency, a database outage would restart every API pod and make things worse.
 - **Worker:**
   - `/healthz`: liveness, process only.
   - `/readyz`: readiness. Returns 200 only once the Kafka client is connected and has joined its consumer group, and the contracts are loaded and compiled.
-  - Workers serve no traffic, so `/readyz` is what rolling updates wait on, and it shows stuck workers in dashboards.
+  - From Milestone 2 workers serve no traffic, so `/readyz` is what rolling updates wait on, and it shows stuck workers in dashboards. In Milestone 1 the worker does serve traffic (the API's synchronous `POST /v1/generate`), so `/readyz` also gates the API: compose starts the API only once the worker is healthy, and the container healthcheck probes `/readyz`.
 - k8s also uses a `startupProbe` on the API (60s budget, per the resource budget) so slow JVM starts on 2 OCPU are not killed by liveness.
 
 ### Abuse and quota guards
@@ -363,10 +363,11 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
      - `POST /courses` (idempotency with 24h expiry, dedupe, FAILED retry with enrollment repointing), `GET /courses/{id}`, `GET /jobs/{id}`.
      - A `StubCourseGenerator` behind the `CourseGenerator` interface.
      - Testcontainers integration tests.
-   - **Part B:** worker generate endpoint and API HTTP client (replacing the stub), `GET /lessons/{id}`, and the items below.
+   - **Part B (done, 2026-11-29, branch `m1-worker`):** worker generate endpoint and API HTTP client (replacing the stub, which stays for tests as `ttl.generator.mode=stub`), `GET /lessons/{id}`, and the items below.
+   - **End-to-end check (PR CI, compose job):** `deploy/compose/e2e/run.sh` mints RS256 tokens with a throwaway key whose JWKS a static container serves as the issuer. It then drives `POST /courses` through the API to the real worker (fake provider), checks the stored rows in Postgres, and validates every `GET /lessons/{id}` body against `contracts/llm/lesson-content`. The API runs its production `JwtDecoder` unchanged. The part A `test` profile cannot be used here: its decoder and key exist only on the test classpath.
    - **Provider schema derivation:** the `Derive` function, the Gemini capability profile, golden snapshot tests, `CONTRACTS_DIR` loading with fail-fast; Docker builds and compose `build.context` move to the repo root.
    - **Probes:** API liveness and readiness groups; worker `/readyz` (contracts loaded; the Kafka condition is added in M2).
-2. **Async:** Kafka consumer groups, transactional outbox relay, job and lesson state machines, `course.outlined` step, `lesson_id` keying, SSE with snapshot on connect and 15s keep-alive, `GET /jobs/{id}`. Also:
+2. **Async:** Kafka consumer groups, transactional outbox relay, job and lesson state machines, `course.outlined` step, `lesson_id` keying, SSE with snapshot on connect and 15s keep-alive (`GET /jobs/{id}` already shipped in M1 part A and stays as the polling fallback). Also:
    - **Topic provisioning:** `deploy/kafka/topics.txt`, `create-topics.sh` (rejects `_`), and the compose `kafka-init` service.
    - **Event versioning check** in every consumer: unknown `schemaVersion` → DLQ, no retry, error log.
    - Worker `/readyz` adds the consumer-group-joined condition.
@@ -454,6 +455,27 @@ Cut from the top:
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-11-29: Milestone 1 part B findings folded in**
+
+| Change | Why |
+|---|---|
+| Milestone 1 gains an **automated end-to-end check** in the PR compose job (API → worker → Postgres → `GET /lessons`) | Finding 1. M1 is "thin end to end", but the plan defined no end-to-end test; at the end of part B each side was only tested against the shared contracts, never against the other. |
+| The e2e uses a **CI-minted key and a static JWKS issuer** container, not the `test` profile | Finding 2. The local-key `test` profile is test-classpath only (`TestJwtConfig`, a key generated per JVM, `application-test.yml`), so a packaged API cannot start with it. The issuer route also exercises the production decoder (JWKS fetch, `iss`, `aud`, `exp`). |
+| API readiness is Postgres only until Redis is used (M4) | Finding 3. The probes section listed Redis, which the API has no client for before Bucket4j. |
+| Worker `/readyz` text corrected for M1 | Finding 4. "Workers serve no traffic" holds from M2; in M1 the API calls the worker synchronously, so its readiness gates the API. |
+| `GET /jobs/{id}` removed from the M2 list | Finding 5. It shipped in M1 part A. |
+
+**2026-11-29: Milestone 1 part B**
+
+| Change | Why |
+|---|---|
+| API `ttl.generator.mode` defaults to **`worker`** (`WorkerCourseGenerator`, JDK `HttpClient`); `stub` is kept for tests and offline runs | The stub was only a stand-in; tests still need a generator without a running worker. |
+| API read timeout (`WORKER_READ_TIMEOUT`, 150s) is longer than the worker's `GENERATE_TIMEOUT` (120s) | The worker then reports its own `TIMEOUT` with usage, instead of the API dropping the connection. |
+| A failed job's `error` is the worker's `CLASS: message`, cut to 500 characters; per-call usage is only logged until `llm_calls` (M4) | Users see why generation failed; token accounting stays in M4. |
+| `GET /lessons/{id}` returns position, status, `contentSchemaVersion` and `content` (null until SUCCEEDED), with the course's enrollment check | Same no-existence-leak rule as courses and jobs. |
+| Docker builds use the **repo root** as context with a root `.dockerignore`; the worker image ships `contracts/{llm,events,http}` at `CONTRACTS_DIR=/contracts` | The worker fails fast without its schemas, and the old per-service contexts could not reach `contracts/`. |
+| Worker `-healthcheck` probes `/readyz`; compose starts the API only after the worker is healthy | Compose dependencies wait on readiness, not just liveness. |
 
 **2026-11-29: Milestone 1 part A findings folded in**
 

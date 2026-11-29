@@ -1,0 +1,244 @@
+{
+  "description": "What the model must return for a lesson request. Self-contained (no $ref) so it can be adapted into provider structured-output schemas. Rules JSON Schema cannot express (e.g. no duplicate MCQ options) are semantic checks in the worker.",
+  "properties": {
+    "blocks": {
+      "items": {
+        "anyOf": [
+          {
+            "properties": {
+              "level": {
+                "maximum": 3,
+                "minimum": 2,
+                "type": "INTEGER"
+              },
+              "text": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "STRING"
+              },
+              "type": {
+                "enum": [
+                  "heading"
+                ],
+                "type": "STRING"
+              }
+            },
+            "propertyOrdering": [
+              "type",
+              "level",
+              "text"
+            ],
+            "required": [
+              "type",
+              "level",
+              "text"
+            ],
+            "type": "OBJECT"
+          },
+          {
+            "properties": {
+              "text": {
+                "maxLength": 4000,
+                "minLength": 1,
+                "type": "STRING"
+              },
+              "type": {
+                "enum": [
+                  "paragraph"
+                ],
+                "type": "STRING"
+              }
+            },
+            "propertyOrdering": [
+              "type",
+              "text"
+            ],
+            "required": [
+              "type",
+              "text"
+            ],
+            "type": "OBJECT"
+          },
+          {
+            "properties": {
+              "code": {
+                "maxLength": 6000,
+                "minLength": 1,
+                "type": "STRING"
+              },
+              "language": {
+                "maxLength": 30,
+                "minLength": 1,
+                "type": "STRING"
+              },
+              "type": {
+                "enum": [
+                  "code"
+                ],
+                "type": "STRING"
+              }
+            },
+            "propertyOrdering": [
+              "type",
+              "language",
+              "code"
+            ],
+            "required": [
+              "type",
+              "language",
+              "code"
+            ],
+            "type": "OBJECT"
+          },
+          {
+            "properties": {
+              "text": {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "STRING"
+              },
+              "type": {
+                "enum": [
+                  "callout"
+                ],
+                "type": "STRING"
+              },
+              "variant": {
+                "enum": [
+                  "info",
+                  "tip",
+                  "warning"
+                ],
+                "type": "STRING"
+              }
+            },
+            "propertyOrdering": [
+              "type",
+              "variant",
+              "text"
+            ],
+            "required": [
+              "type",
+              "variant",
+              "text"
+            ],
+            "type": "OBJECT"
+          },
+          {
+            "properties": {
+              "items": {
+                "items": {
+                  "maxLength": 500,
+                  "minLength": 1,
+                  "type": "STRING"
+                },
+                "maxItems": 20,
+                "minItems": 1,
+                "type": "ARRAY"
+              },
+              "ordered": {
+                "type": "BOOLEAN"
+              },
+              "type": {
+                "enum": [
+                  "list"
+                ],
+                "type": "STRING"
+              }
+            },
+            "propertyOrdering": [
+              "type",
+              "ordered",
+              "items"
+            ],
+            "required": [
+              "type",
+              "ordered",
+              "items"
+            ],
+            "type": "OBJECT"
+          }
+        ]
+      },
+      "maxItems": 40,
+      "minItems": 3,
+      "type": "ARRAY"
+    },
+    "mcqs": {
+      "items": {
+        "properties": {
+          "answerIndex": {
+            "maximum": 3,
+            "minimum": 0,
+            "type": "INTEGER"
+          },
+          "explanation": {
+            "maxLength": 800,
+            "minLength": 5,
+            "type": "STRING"
+          },
+          "options": {
+            "description": "Exactly four options, so answerIndex can be bounded by the schema itself.",
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "STRING"
+            },
+            "maxItems": 4,
+            "minItems": 4,
+            "type": "ARRAY"
+          },
+          "question": {
+            "maxLength": 400,
+            "minLength": 5,
+            "type": "STRING"
+          }
+        },
+        "propertyOrdering": [
+          "question",
+          "options",
+          "answerIndex",
+          "explanation"
+        ],
+        "required": [
+          "question",
+          "options",
+          "answerIndex",
+          "explanation"
+        ],
+        "type": "OBJECT"
+      },
+      "maxItems": 5,
+      "minItems": 3,
+      "type": "ARRAY"
+    },
+    "objectives": {
+      "items": {
+        "maxLength": 200,
+        "minLength": 3,
+        "type": "STRING"
+      },
+      "maxItems": 6,
+      "minItems": 1,
+      "type": "ARRAY"
+    },
+    "title": {
+      "maxLength": 120,
+      "minLength": 3,
+      "type": "STRING"
+    }
+  },
+  "propertyOrdering": [
+    "title",
+    "objectives",
+    "blocks",
+    "mcqs"
+  ],
+  "required": [
+    "title",
+    "objectives",
+    "blocks",
+    "mcqs"
+  ],
+  "type": "OBJECT"
+}

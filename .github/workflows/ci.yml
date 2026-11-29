@@ -64,22 +64,46 @@ jobs:
       - run: npm run validate
 
   compose:
-    name: compose (stack comes up healthy)
+    name: compose (stack healthy + end-to-end)
     runs-on: ubuntu-24.04
     needs: [api, worker]
+    env:
+      # Base stack plus the e2e override: a static JWKS issuer the API trusts instead of Auth0.
+      COMPOSE: >-
+        docker compose -f deploy/compose/docker-compose.yml
+        -f deploy/compose/docker-compose.e2e.yml --profile apps
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - name: Install contract validator
+        run: npm ci
+        working-directory: contracts
+      - name: Generate a throwaway signing key and its JWKS
+        run: deploy/compose/e2e/jwt.sh keys
       - name: Start infra and apps, wait for healthchecks
-        run: >-
-          docker compose -f deploy/compose/docker-compose.yml --profile apps
-          up -d --build --wait --wait-timeout 300
+        run: $COMPOSE up -d --build --wait --wait-timeout 300
       - name: Probe health endpoints
         run: |
-          curl -fsS http://localhost:8080/actuator/health
+          curl -fsS http://localhost:8080/actuator/health/liveness
+          curl -fsS http://localhost:8080/actuator/health/readiness
           curl -fsS http://localhost:8081/healthz
+          curl -fsS http://localhost:8081/readyz
+      - name: Worker generates a course with the fake provider
+        run: |
+          curl -fsS -X POST http://localhost:8081/v1/generate \
+            -H 'Content-Type: application/json' \
+            --data @contracts/examples/http/generate-request.valid.json \
+            -o generate.json
+          jq -e '(.lessons | length) == (.outline.modules | length)' generate.json
+      - name: "End to end: POST /courses -> worker -> Postgres -> GET /lessons"
+        run: deploy/compose/e2e/run.sh
       - name: Logs on failure
         if: failure()
-        run: docker compose -f deploy/compose/docker-compose.yml --profile apps logs
+        run: $COMPOSE logs
       - name: Tear down
         if: always()
-        run: docker compose -f deploy/compose/docker-compose.yml --profile apps down -v
+        run: $COMPOSE down -v

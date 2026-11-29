@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/http/generate-request.schema.json",
+  "title": "POST /v1/generate request (API -> worker)",
+  "description": "Milestone 1 synchronous generation: one request produces the outline and every lesson. Mirrors the course.requested payload.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "topic",
+    "topicNorm",
+    "promptVersion",
+    "constraints"
+  ],
+  "properties": {
+    "topic": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "topicNorm": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "promptVersion": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "modules",
+        "lessonsPerModule"
+      ],
+      "properties": {
+        "modules": {
+          "$ref": "../events/common.schema.json#/$defs/range"
+        },
+        "lessonsPerModule": {
+          "$ref": "../events/common.schema.json#/$defs/range"
+        }
+      }
+    }
+  }
+}

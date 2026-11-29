@@ -99,10 +99,12 @@ services:
 
   # Application containers. Not started by default; use:
   #   docker compose -f deploy/compose/docker-compose.yml --profile apps up -d --build --wait
+  # Both images build from the repo root, so the worker image can include contracts/.
   api:
     profiles: ["apps"]
     build:
-      context: ../../api
+      context: ../..
+      dockerfile: api/Dockerfile
     ports:
       - "8080:8080"
     environment:
@@ -111,6 +113,8 @@ services:
       # authenticated calls return 401 until real values are set (see README).
       AUTH0_ISSUER_URI: ${AUTH0_ISSUER_URI:-https://auth0-not-configured.invalid/}
       AUTH0_AUDIENCE: ${AUTH0_AUDIENCE:-https://api.text-to-learn.local}
+      TTL_GENERATOR_MODE: worker
+      WORKER_URL: http://worker:8081
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
       interval: 10s
@@ -125,14 +129,18 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      worker:
+        condition: service_healthy
 
   worker:
     profiles: ["apps"]
     build:
-      context: ../../worker
+      context: ../..
+      dockerfile: worker/Dockerfile
     ports:
       - "8081:8081"
     healthcheck:
+      # Probes /readyz: contracts loaded and provider configured.
       test: ["CMD", "/worker", "-healthcheck"]
       interval: 10s
       timeout: 3s
@@ -141,6 +149,12 @@ services:
     mem_limit: 256m
     environment:
       GOMEMLIMIT: 200MiB
+      # fake by default (no API key needed). For real calls set LLM_PROVIDER=gemini,
+      # GEMINI_API_KEY and GEMINI_MODEL in deploy/compose/.env (git-ignored).
+      LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      FAKE_LATENCY: ${FAKE_LATENCY:-200ms}
     depends_on:
       kafka:
         condition: service_healthy

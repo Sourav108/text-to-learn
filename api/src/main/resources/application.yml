@@ -38,7 +38,13 @@ ttl:
     cleanup-interval: PT1H   # ISO-8601: also read by @Scheduled
     cleanup-batch-size: 1000
   generator:
-    mode: stub   # stub until the worker HTTP client lands (Milestone 1 part B)
+    # worker: call the Go worker over HTTP. stub: offline placeholder course (tests, no worker).
+    mode: ${TTL_GENERATOR_MODE:worker}
+  worker:
+    base-url: ${WORKER_URL:http://localhost:8081}
+    connect-timeout: PT2S
+    # Longer than the worker's GENERATE_TIMEOUT (120s) so the worker reports its own timeout first.
+    read-timeout: ${WORKER_READ_TIMEOUT:PT150S}
 
 management:
   endpoints:

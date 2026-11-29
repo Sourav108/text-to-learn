@@ -1,11 +1,13 @@
 # syntax=docker/dockerfile:1
+# Build context: the repo root, like the worker's.
+#   docker build -f api/Dockerfile .
 # Multi-arch (amd64 + arm64): both base images publish arm64 variants.
 FROM eclipse-temurin:21-jdk-noble AS build
 WORKDIR /src
-COPY gradlew settings.gradle.kts build.gradle.kts ./
-COPY gradle ./gradle
+COPY api/gradlew api/settings.gradle.kts api/build.gradle.kts ./
+COPY api/gradle ./gradle
 RUN ./gradlew --no-daemon dependencies > /dev/null
-COPY src ./src
+COPY api/src ./src
 RUN ./gradlew --no-daemon bootJar -x test \
  && cp build/libs/api-*.jar /app.jar
 

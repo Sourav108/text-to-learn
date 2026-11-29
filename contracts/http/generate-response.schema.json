@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Sourav108/text-to-learn/blob/main/contracts/http/generate-response.schema.json",
+  "title": "POST /v1/generate 200 response (worker -> API)",
+  "description": "The validated outline and every lesson. lessons[m][l] is the content of outline.modules[m].lessons[l]; the worker guarantees the shapes match.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "outline",
+    "lessons",
+    "usage"
+  ],
+  "properties": {
+    "outline": {
+      "$ref": "../llm/course-outline.schema.json"
+    },
+    "lessons": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 6,
+      "items": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 5,
+        "items": {
+          "$ref": "../llm/lesson-content.schema.json"
+        }
+      }
+    },
+    "usage": {
+      "$ref": "../events/common.schema.json#/$defs/usage"
+    }
+  }
+}
