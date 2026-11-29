@@ -9,12 +9,12 @@ import org.springframework.context.annotation.Import;
 import org.springframework.test.context.ActiveProfiles;
 
 /**
- * Full application on a random port, with Testcontainers Postgres. All such tests share one cached
- * context and one container.
+ * Full application on a random port, with Testcontainers Postgres and locally signed JWTs. All such
+ * tests share one cached context and one container.
  */
 @Target(ElementType.TYPE)
 @Retention(RetentionPolicy.RUNTIME)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @ActiveProfiles("test")
-@Import(TestcontainersConfig.class)
+@Import({TestcontainersConfig.class, TestJwtConfig.class})
 public @interface IntegrationTest {}

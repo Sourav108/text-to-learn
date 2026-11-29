@@ -19,6 +19,13 @@ server:
   port: ${PORT:8080}
   shutdown: graceful
 
+ttl:
+  auth:
+    # Required, no defaults: startup fails if they are missing.
+    # Auth0: issuer is https://<tenant>.auth0.com/ (trailing slash), audience is the API identifier.
+    issuer: ${AUTH0_ISSUER_URI}
+    audience: ${AUTH0_AUDIENCE}
+
 management:
   endpoints:
     web:

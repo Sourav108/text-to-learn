@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.sourav108.texttolearn.support.Api;
 import io.github.sourav108.texttolearn.support.IntegrationTest;
+import io.github.sourav108.texttolearn.support.TestJwts;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -39,6 +40,9 @@ class HealthEndpointTest {
 
   @Test
   void otherActuatorEndpointsAreNotExposed() {
-    assertThat(api.get("/actuator/env", null).statusCode()).isEqualTo(404);
+    // Not public, and not exposed even to an authenticated caller.
+    assertThat(api.get("/actuator/env", null).statusCode()).isEqualTo(401);
+    assertThat(api.get("/actuator/env", TestJwts.valid("auth0|health-test")).statusCode())
+        .isEqualTo(404);
   }
 }

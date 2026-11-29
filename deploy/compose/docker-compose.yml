@@ -105,8 +105,14 @@ services:
       context: ../../api
     ports:
       - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/texttolearn
+      # Placeholders so the API starts locally without an Auth0 tenant. Health probes work;
+      # authenticated calls return 401 until real values are set (see README).
+      AUTH0_ISSUER_URI: ${AUTH0_ISSUER_URI:-https://auth0-not-configured.invalid/}
+      AUTH0_AUDIENCE: ${AUTH0_AUDIENCE:-https://api.text-to-learn.local}
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
       interval: 10s
       timeout: 3s
       retries: 12
