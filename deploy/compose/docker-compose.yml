@@ -57,7 +57,7 @@ services:
       KAFKA_DEFAULT_REPLICATION_FACTOR: 1
       KAFKA_MIN_INSYNC_REPLICAS: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-      # Topics are created explicitly (Milestone 2), never by a typo in a producer.
+      # Topics are created only by kafka-init (deploy/kafka/topics.txt), never by a typo in a producer.
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       KAFKA_HEAP_OPTS: -Xms512m -Xmx768m
@@ -73,6 +73,22 @@ services:
       start_period: 20s
     mem_limit: 1536m
     restart: unless-stopped
+
+  # One-shot: creates the topics in deploy/kafka/topics.txt, then exits 0. Idempotent.
+  # The API and worker start only after it succeeds.
+  kafka-init:
+    image: apache/kafka:4.3.2
+    entrypoint: ["/bin/bash", "/kafka-setup/create-topics.sh", "/kafka-setup/topics.txt"]
+    environment:
+      BOOTSTRAP_SERVER: kafka:19092
+      KAFKA_HEAP_OPTS: -Xmx256m
+    volumes:
+      - ../kafka:/kafka-setup:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+    mem_limit: 512m
+    restart: "no"
 
   redis:
     image: redis:7.4.12-alpine
@@ -113,6 +129,11 @@ services:
       # authenticated calls return 401 until real values are set (see README).
       AUTH0_ISSUER_URI: ${AUTH0_ISSUER_URI:-https://auth0-not-configured.invalid/}
       AUTH0_AUDIENCE: ${AUTH0_AUDIENCE:-https://api.text-to-learn.local}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      # sync (default until Milestone 2 part B): POST /courses calls the worker's
+      # POST /v1/generate. async: outbox -> course.requested -> worker -> course.outlined;
+      # part A stops at lesson fan-out (lessons stay QUEUED until part B).
+      TTL_PIPELINE_MODE: ${TTL_PIPELINE_MODE:-sync}
       TTL_GENERATOR_MODE: worker
       WORKER_URL: http://worker:8081
     healthcheck:
@@ -125,8 +146,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      kafka:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       worker:
@@ -140,7 +161,7 @@ services:
     ports:
       - "8081:8081"
     healthcheck:
-      # Probes /readyz: contracts loaded and provider configured.
+      # Probes /readyz: contracts loaded, provider configured, consumer group joined.
       test: ["CMD", "/worker", "-healthcheck"]
       interval: 10s
       timeout: 3s
@@ -153,14 +174,21 @@ services:
       # GEMINI_API_KEY in deploy/compose/.env (git-ignored). GEMINI_MODEL is optional:
       # empty means gemini-flash-lite-latest (the free tier's highest limits).
       # With a real provider, LESSON_CONCURRENCY=1 keeps a course under ~15 RPM (see PLAN.md).
+      # Real providers always consume one record at a time (CONSUMER_CONCURRENCY=1) until
+      # the Milestone 3 rate limiter; the fake provider defaults to 12 partitions at once.
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-}
       FAKE_LATENCY: ${FAKE_LATENCY:-200ms}
+      KAFKA_BROKERS: kafka:19092
+      CONSUMER_CONCURRENCY: ${CONSUMER_CONCURRENCY:-}
+      # Dev-only POST /v1/generate (whole-course provider smoke test). On in compose only
+      # because the API's sync mode still calls it; Milestone 2 part B turns it off here.
+      DEV_GENERATE_ENDPOINT: ${DEV_GENERATE_ENDPOINT:-true}
       LESSON_CONCURRENCY: ${LESSON_CONCURRENCY:-4}
     depends_on:
-      kafka:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 

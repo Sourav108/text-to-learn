@@ -1,0 +1,19 @@
+# The single declaration of every Kafka topic (PLAN.md, Kafka Topics).
+# Read by create-topics.sh (compose kafka-init service, k8s Job) and by the API's
+# integration tests. Applications never create topics; broker auto-creation is off.
+#
+# Naming: <entity>.<event>, dots only, never underscores ('.' and '_' collide in
+# Kafka metric names). create-topics.sh rejects any name containing '_'.
+#
+# Partitions only ever go up: raising a count here is applied on the next run,
+# lowering it is reported and ignored (Kafka cannot remove partitions).
+#
+# name                   partitions  retention.ms  cleanup.policy
+course.requested         3           604800000     delete
+course.outlined          3           604800000     delete
+lesson.requested         12          604800000     delete
+lesson.completed         6           604800000     delete
+course.requested.dlq     1           2592000000    delete
+lesson.requested.dlq     1           2592000000    delete
+course.outlined.dlq      1           2592000000    delete
+lesson.completed.dlq     1           2592000000    delete
