@@ -152,6 +152,7 @@ public class CourseRepository {
   public Optional<CourseView> findForUser(UUID courseId, UUID userId) {
     record Header(
         UUID id,
+        UUID viaJobId,
         String topicDisplay,
         String title,
         String description,
@@ -162,7 +163,7 @@ public class CourseRepository {
     Optional<Header> header =
         jdbc.sql(
                 """
-                SELECT c.id, c.topic_display, c.title, c.description, c.status,
+                SELECT c.id, e.via_job_id, c.topic_display, c.title, c.description, c.status,
                        c.prompt_version, c.created_at
                 FROM courses c
                 JOIN enrollments e ON e.course_id = c.id AND e.user_id = :user
@@ -217,6 +218,7 @@ public class CourseRepository {
     return Optional.of(
         new CourseView(
             h.id(),
+            h.viaJobId(),
             h.topicDisplay(),
             h.title(),
             h.description(),

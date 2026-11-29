@@ -104,6 +104,8 @@ public class CourseService {
       CourseRepository.CourseRef existing = courses.lockByTopic(topic.hash(), pv);
       if ("FAILED".equals(existing.status()) && courses.resetFailed(existing.id())) {
         decision = startNewJob(userId, existing.id());
+        // Everyone already enrolled follows the new job, not the failed one.
+        enrollments.repointCourse(existing.id(), decision.result().jobId());
       } else {
         UUID jobId = jobs.latestCourseJob(existing.id());
         enrollments.enrollIfAbsent(userId, existing.id(), jobId, true);

@@ -40,9 +40,6 @@ public class ControllableGenerator implements CourseGenerator {
   @Override
   public GeneratedCourse generate(GenerationRequest request) {
     calls.computeIfAbsent(request.topicNorm(), k -> new AtomicInteger()).incrementAndGet();
-    if (failOnce.remove(request.topicNorm())) {
-      throw new GenerationException("injected failure");
-    }
     if (!delay.isZero()) {
       try {
         Thread.sleep(delay);
@@ -50,6 +47,9 @@ public class ControllableGenerator implements CourseGenerator {
         Thread.currentThread().interrupt();
         throw new GenerationException("interrupted", e);
       }
+    }
+    if (failOnce.remove(request.topicNorm())) {
+      throw new GenerationException("injected failure");
     }
     return stub.generate(request);
   }

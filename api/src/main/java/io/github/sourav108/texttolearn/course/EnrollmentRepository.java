@@ -43,4 +43,15 @@ public class EnrollmentRepository {
         .param("job", jobId)
         .update();
   }
+
+  /**
+   * Points every enrollment in a course at {@code jobId}. Used when a FAILED course is retried, so
+   * no enrollee is left following the superseded job. Runs under the course row lock.
+   */
+  public int repointCourse(UUID courseId, UUID jobId) {
+    return jdbc.sql("UPDATE enrollments SET via_job_id = :job WHERE course_id = :course")
+        .param("course", courseId)
+        .param("job", jobId)
+        .update();
+  }
 }

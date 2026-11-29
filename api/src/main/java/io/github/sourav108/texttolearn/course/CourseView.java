@@ -6,10 +6,12 @@ import java.util.UUID;
 
 /**
  * Course structure returned by {@code GET /courses/{id}}. Lesson content is not included; it is
- * served per lesson by {@code GET /lessons/{id}}.
+ * served per lesson by {@code GET /lessons/{id}}. {@code currentJobId} is the generation job this
+ * user should follow; it moves to the new job when a failed course is retried.
  */
 public record CourseView(
     UUID id,
+    UUID currentJobId,
     String topic,
     String title,
     String description,

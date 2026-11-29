@@ -76,6 +76,8 @@ class CourseApiIT {
     String courseId = body.get("courseId").asString();
     assertThat(body.get("deduplicated").asBoolean()).isFalse();
     assertThat(response.headers().firstValue("Location")).hasValue("/jobs/" + jobId);
+    assertThat(api.body(api.get("/courses/" + courseId, alice)).get("currentJobId").asString())
+        .isEqualTo(jobId);
 
     JsonNode job = api.body(api.get("/jobs/" + jobId, alice));
     assertThat(job.get("status").asString()).isEqualTo("COMPLETED");
@@ -232,6 +234,64 @@ class CourseApiIT {
     assertThat(api.body(api.get("/courses/" + courseId, alice)).get("status").asString())
         .isEqualTo("READY");
     assertThat(generator.callsFor(norm(topic))).isEqualTo(2);
+  }
+
+  @Test
+  void retryingAFailedCourseRepointsEveryEnrolleeAtTheNewJob() throws Exception {
+    // Alice's generation will fail after 800 ms; Carol joins while it is still running.
+    generator.failNextFor(norm(topic));
+    generator.setDelay(Duration.ofMillis(800));
+    JsonNode aliceResult;
+    JsonNode carolResult;
+    UUID courseId;
+    try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+      Future<HttpResponse<String>> aliceCall =
+          pool.submit(() -> api.postCourse(alice, key(), topic));
+      courseId = awaitCourseFor(norm(topic));
+      carolResult = api.body(api.postCourse(carol, key(), topic));
+      aliceResult = api.body(aliceCall.get());
+    }
+    generator.setDelay(Duration.ZERO);
+    String failedJob = aliceResult.get("jobId").asString();
+    assertThat(carolResult.get("deduplicated").asBoolean()).isTrue();
+    assertThat(carolResult.get("jobId").asString()).isEqualTo(failedJob);
+    assertThat(api.body(api.get("/jobs/" + failedJob, carol)).get("status").asString())
+        .isEqualTo("FAILED");
+
+    // Bob's request retries the FAILED course with a new job.
+    JsonNode retry = api.body(api.postCourse(bob, key(), topic));
+    String newJob = retry.get("jobId").asString();
+    assertThat(newJob).isNotEqualTo(failedJob);
+
+    for (String token : List.of(alice, bob, carol)) {
+      JsonNode course = api.body(api.get("/courses/" + courseId, token));
+      assertThat(course.get("currentJobId").asString()).isEqualTo(newJob);
+      assertThat(course.get("status").asString()).isEqualTo("READY");
+    }
+    assertThat(
+            jdbc.sql("SELECT via_job_id FROM enrollments WHERE course_id = :id")
+                .param("id", courseId)
+                .query(UUID.class)
+                .list())
+        .hasSize(3)
+        .containsOnly(UUID.fromString(newJob));
+    // Repointing changes which job is followed, not how each user enrolled.
+    assertThat(enrollmentFlags(courseId.toString())).containsExactlyInAnyOrder(false, true, false);
+  }
+
+  private UUID awaitCourseFor(String topicNorm) throws InterruptedException {
+    for (int i = 0; i < 250; i++) {
+      List<UUID> ids =
+          jdbc.sql("SELECT id FROM courses WHERE topic_norm = :norm")
+              .param("norm", topicNorm)
+              .query(UUID.class)
+              .list();
+      if (!ids.isEmpty()) {
+        return ids.getFirst();
+      }
+      Thread.sleep(20);
+    }
+    throw new AssertionError("course for " + topicNorm + " was never created");
   }
 
   @Test
