@@ -3,26 +3,37 @@ package io.github.sourav108.texttolearn.course;
 import io.github.sourav108.texttolearn.common.ApiException;
 import io.github.sourav108.texttolearn.common.Hashing;
 import io.github.sourav108.texttolearn.common.UuidV7;
+import io.github.sourav108.texttolearn.event.EventFactory;
+import io.github.sourav108.texttolearn.event.Topics;
 import io.github.sourav108.texttolearn.generation.CourseGenerator;
 import io.github.sourav108.texttolearn.generation.GeneratedCourse;
 import io.github.sourav108.texttolearn.generation.GenerationException;
 import io.github.sourav108.texttolearn.generation.GenerationProperties;
 import io.github.sourav108.texttolearn.generation.GenerationRequest;
 import io.github.sourav108.texttolearn.job.JobRepository;
+import io.github.sourav108.texttolearn.outbox.OutboxRepository;
+import io.github.sourav108.texttolearn.pipeline.PipelineProperties;
 import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
+import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Handles {@code POST /courses}.
  *
  * <p>One short transaction decides the outcome: create the course and job, join an existing course,
- * or retry a FAILED one. It also records the Idempotency-Key with the response. Generation then
- * runs outside any transaction, because LLM calls are slow. In Milestone 1 it runs synchronously
- * inside the request; Milestone 2 replaces that with the outbox and Kafka.
+ * or retry a FAILED one. It also records the Idempotency-Key with the response.
+ *
+ * <ul>
+ *   <li>Async mode ({@code ttl.pipeline.mode=async}): the same transaction writes a {@code
+ *       course.requested} outbox row for a new job; the relay publishes it after commit.
+ *   <li>Sync mode (Milestone 1, removed in Milestone 2 part B): generation runs after commit,
+ *       inside the request, outside any transaction because LLM calls are slow.
+ * </ul>
  */
 @Service
 public class CourseService {
@@ -33,9 +44,12 @@ public class CourseService {
   private final EnrollmentRepository enrollments;
   private final IdempotencyRepository idempotency;
   private final JobRepository jobs;
-  private final CourseGenerator generator;
+  private final OutboxRepository outbox;
+  private final EventFactory events;
+  private final ObjectProvider<CourseGenerator> generator;
   private final GenerationProperties generation;
   private final IdempotencyProperties idempotencyProps;
+  private final PipelineProperties pipeline;
   private final TransactionTemplate tx;
 
   public CourseService(
@@ -43,17 +57,23 @@ public class CourseService {
       EnrollmentRepository enrollments,
       IdempotencyRepository idempotency,
       JobRepository jobs,
-      CourseGenerator generator,
+      OutboxRepository outbox,
+      EventFactory events,
+      ObjectProvider<CourseGenerator> generator,
       GenerationProperties generation,
       IdempotencyProperties idempotencyProps,
+      PipelineProperties pipeline,
       TransactionTemplate tx) {
     this.courses = courses;
     this.enrollments = enrollments;
     this.idempotency = idempotency;
     this.jobs = jobs;
+    this.outbox = outbox;
+    this.events = events;
     this.generator = generator;
     this.generation = generation;
     this.idempotencyProps = idempotencyProps;
+    this.pipeline = pipeline;
     this.tx = tx;
   }
 
@@ -75,7 +95,7 @@ public class CourseService {
           .orElseThrow(() -> new IllegalStateException("idempotency key vanished", e));
     }
 
-    if (decision.startGeneration()) {
+    if (decision.startGeneration() && !pipeline.async()) {
       generate(decision.result(), topic);
     }
     return decision.result();
@@ -101,11 +121,11 @@ public class CourseService {
     Decision decision;
 
     if (courses.insertIfAbsent(courseId, topic, pv, userId)) {
-      decision = startNewJob(userId, courseId);
+      decision = startNewJob(userId, courseId, topic);
     } else {
       CourseRepository.CourseRef existing = courses.lockByTopic(topic.hash(), pv);
       if ("FAILED".equals(existing.status()) && courses.resetFailed(existing.id())) {
-        decision = startNewJob(userId, existing.id());
+        decision = startNewJob(userId, existing.id(), topic);
         // Everyone already enrolled follows the new job, not the failed one.
         enrollments.repointCourse(existing.id(), decision.result().jobId());
       } else {
@@ -121,11 +141,34 @@ public class CourseService {
     return decision;
   }
 
-  private Decision startNewJob(UUID userId, UUID courseId) {
+  private Decision startNewJob(UUID userId, UUID courseId, NormalizedTopic topic) {
     UUID jobId = UuidV7.next();
     jobs.insertCourseJob(jobId, userId, courseId);
     enrollments.enrollAsGenerator(userId, courseId, jobId);
+    if (pipeline.async()) {
+      outbox.enqueue(
+          Topics.COURSE_REQUESTED, courseId.toString(), courseRequested(jobId, courseId, topic));
+    }
     return new Decision(new CourseRequestResult(jobId, courseId, false), true);
+  }
+
+  /** contracts/events/course.requested: no provider choice, which is a worker concern. */
+  private ObjectNode courseRequested(UUID jobId, UUID courseId, NormalizedTopic topic) {
+    EventFactory.Envelope env = events.envelope(Topics.COURSE_REQUESTED, jobId, courseId, 1);
+    ObjectNode p = env.payload();
+    p.put("topic", topic.display());
+    p.put("topicNorm", topic.norm());
+    p.put("promptVersion", generation.promptVersion());
+    ObjectNode constraints = p.putObject("constraints");
+    constraints
+        .putObject("modules")
+        .put("min", generation.modules().min())
+        .put("max", generation.modules().max());
+    constraints
+        .putObject("lessonsPerModule")
+        .put("min", generation.lessonsPerModule().min())
+        .put("max", generation.lessonsPerModule().max());
+    return env.event();
   }
 
   private void generate(CourseRequestResult result, NormalizedTopic topic) {
@@ -136,13 +179,15 @@ public class CourseService {
     }
     try {
       GeneratedCourse course =
-          generator.generate(
-              new GenerationRequest(
-                  topic.display(),
-                  topic.norm(),
-                  generation.promptVersion(),
-                  generation.modules(),
-                  generation.lessonsPerModule()));
+          generator
+              .getObject()
+              .generate(
+                  new GenerationRequest(
+                      topic.display(),
+                      topic.norm(),
+                      generation.promptVersion(),
+                      generation.modules(),
+                      generation.lessonsPerModule()));
       checkShape(course);
       tx.executeWithoutResult(status -> {
         courses.saveGenerated(courseId, course);

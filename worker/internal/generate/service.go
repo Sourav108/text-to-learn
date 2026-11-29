@@ -1,5 +1,7 @@
-// Package generate produces a whole course synchronously: outline first, then
-// every lesson in parallel. Every model output is validated against the full
+// Package generate calls the provider and validates what it returns. Outline
+// serves the Kafka outline step; Generate produces a whole course
+// synchronously (outline first, then every lesson in parallel) for the
+// dev-only POST /v1/generate. Every model output is validated against the full
 // contract (contracts/llm) and the semantic rules, whatever the provider was
 // sent. Milestone 1 has no retries and no repair: the first invalid output or
 // provider error fails the course.
@@ -90,7 +92,34 @@ func (r *recorder) usage() Usage {
 	return Usage{Calls: append([]llm.Call{}, r.calls...)}
 }
 
-// Generate returns the course or a *Failure.
+// Outline generates and validates one course outline: the outline step of
+// the Kafka pipeline (course.requested -> course.outlined). It returns the
+// compact outline JSON and the usage of every call, or a *Failure carrying
+// the usage so far.
+func (s *Service) Outline(ctx context.Context, req Request) (json.RawMessage, Usage, error) {
+	rec := &recorder{}
+	raw, _, err := s.outline(ctx, rec, req)
+	if err != nil {
+		f := s.classify(ctx, err)
+		f.Usage = rec.usage()
+		return nil, f.Usage, f
+	}
+	return raw, rec.usage(), nil
+}
+
+func (s *Service) outline(ctx context.Context, rec *recorder, req Request) (json.RawMessage, Outline, error) {
+	res, err := s.provider.GenerateOutline(ctx, llm.OutlineRequest{
+		Topic: req.Topic, TopicNorm: req.TopicNorm, PromptVersion: req.PromptVersion, Constraints: req.Constraints,
+	})
+	var outline Outline
+	raw, err := s.accept(rec, res, err, contracts.CourseOutline, "outline", &outline, func() []string {
+		return checkOutline(outline, req.Constraints)
+	})
+	return raw, outline, err
+}
+
+// Generate returns the whole course or a *Failure. It backs the dev-only
+// POST /v1/generate provider smoke test; the API no longer calls it.
 func (s *Service) Generate(ctx context.Context, req Request) (*Response, error) {
 	rec := &recorder{}
 	fail := func(err error) (*Response, error) {
@@ -99,13 +128,7 @@ func (s *Service) Generate(ctx context.Context, req Request) (*Response, error) 
 		return nil, f
 	}
 
-	res, err := s.provider.GenerateOutline(ctx, llm.OutlineRequest{
-		Topic: req.Topic, TopicNorm: req.TopicNorm, PromptVersion: req.PromptVersion, Constraints: req.Constraints,
-	})
-	var outline Outline
-	outlineRaw, err := s.accept(rec, res, err, contracts.CourseOutline, "outline", &outline, func() []string {
-		return checkOutline(outline, req.Constraints)
-	})
+	outlineRaw, outline, err := s.outline(ctx, rec, req)
 	if err != nil {
 		return fail(err)
 	}

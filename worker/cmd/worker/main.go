@@ -1,8 +1,11 @@
 // Command worker is the Text-to-Learn generation worker.
 //
-// Milestone 1 serves POST /v1/generate, which the API calls synchronously to
-// generate a whole course with the configured LLM provider (fake or Gemini).
-// Kafka consumers replace this in Milestone 2 (see PLAN.md).
+// It is a Kafka consumer group member (see internal/consumer): it consumes
+// course.requested, generates the outline with the configured LLM provider
+// (fake or Gemini) and publishes course.outlined. It serves /healthz and
+// /readyz (ready once it has joined its consumer group). With
+// DEV_GENERATE_ENDPOINT=true it also serves POST /v1/generate, a whole-course
+// provider smoke test for development.
 package main
 
 import (
@@ -19,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Sourav108/text-to-learn/worker/internal/config"
+	"github.com/Sourav108/text-to-learn/worker/internal/consumer"
 	"github.com/Sourav108/text-to-learn/worker/internal/contracts"
 	"github.com/Sourav108/text-to-learn/worker/internal/generate"
 	"github.com/Sourav108/text-to-learn/worker/internal/httpapi"
@@ -51,11 +55,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	handler, err := build(cfg, logger)
+	a, err := build(cfg, logger)
 	if err != nil {
 		logger.Error("startup failed", "err", err)
 		os.Exit(1)
 	}
+	defer a.consumer.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -65,14 +70,21 @@ func main() {
 		logger.Error("listen failed", "err", err)
 		os.Exit(1)
 	}
-	if err := run(ctx, ln, handler, cfg.WriteTimeout(), logger); err != nil {
+	if err := run(ctx, ln, a, cfg.WriteTimeout(), logger); err != nil {
 		logger.Error("worker stopped with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-// build loads the contracts and the provider, failing fast on either.
-func build(cfg config.Config, logger *slog.Logger) (http.Handler, error) {
+// app is the wired worker: its HTTP handler and its consumer.
+type app struct {
+	handler  http.Handler
+	consumer *consumer.Consumer
+}
+
+// build loads the contracts and the provider, failing fast on either, and
+// creates the consumer (which connects to Kafka in the background).
+func build(cfg config.Config, logger *slog.Logger) (*app, error) {
 	set, err := contracts.Load(cfg.ContractsDir)
 	if err != nil {
 		return nil, err
@@ -100,15 +112,42 @@ func build(cfg config.Config, logger *slog.Logger) (http.Handler, error) {
 			FailureRate: cfg.FakeFailureRate, InvalidJSONRate: cfg.FakeInvalidJSONRate,
 		})
 	}
+	gen := generate.New(provider, set, cfg.LessonConcurrency)
+	c, err := consumer.New(consumer.Config{
+		Brokers: cfg.KafkaBrokers, Group: cfg.KafkaGroup, Concurrency: cfg.ConsumerConcurrency,
+		TaskTimeout: cfg.GenerateTimeout, Provider: provider.Name(), WorkerVersion: cfg.WorkerVersion,
+	}, set, gen, logger)
+	if err != nil {
+		return nil, err
+	}
+	opts := httpapi.Options{Ready: c.Ready, Contracts: set, Timeout: cfg.GenerateTimeout, Log: logger}
+	if cfg.DevGenerateEndpoint {
+		opts.Generator = gen
+		logger.Warn("DEV_GENERATE_ENDPOINT is on: serving POST /v1/generate (development only)")
+	}
 	logger.Info("worker configured", "provider", provider.Name(), "contracts", cfg.ContractsDir,
-		"generateTimeout", cfg.GenerateTimeout, "lessonConcurrency", cfg.LessonConcurrency)
-	return httpapi.New(generate.New(provider, set, cfg.LessonConcurrency), set, cfg.GenerateTimeout, logger), nil
+		"brokers", cfg.KafkaBrokers, "group", cfg.KafkaGroup, "consumerConcurrency", cfg.ConsumerConcurrency,
+		"generateTimeout", cfg.GenerateTimeout, "devGenerateEndpoint", cfg.DevGenerateEndpoint)
+	return &app{handler: httpapi.New(opts), consumer: c}, nil
 }
 
-// run serves HTTP on ln until ctx is cancelled, then shuts down gracefully.
-func run(ctx context.Context, ln net.Listener, handler http.Handler, writeTimeout time.Duration, logger *slog.Logger) error {
+// run serves HTTP on ln and runs the consumer until ctx is cancelled (or the
+// consumer fails), then shuts both down gracefully.
+func run(ctx context.Context, ln net.Listener, a *app, writeTimeout time.Duration, logger *slog.Logger) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	consumerErr := make(chan error, 1)
+	go func() {
+		err := a.consumer.Run(ctx)
+		if err != nil {
+			logger.Error("consumer stopped", "err", err)
+		}
+		consumerErr <- err
+		cancel()
+	}()
+
 	srv := &http.Server{
-		Handler:           handler,
+		Handler:           a.handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      writeTimeout,
@@ -128,15 +167,16 @@ func run(ctx context.Context, ln net.Listener, handler http.Handler, writeTimeou
 	}
 
 	logger.Info("shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-	defer cancel()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancelShutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	return nil
+	// The consumer finishes the record in hand (bounded by GENERATE_TIMEOUT).
+	return <-consumerErr
 }
 
 func probe(ctx context.Context, url string) error {

@@ -8,6 +8,9 @@ COPY api/gradlew api/settings.gradle.kts api/build.gradle.kts ./
 COPY api/gradle ./gradle
 RUN ./gradlew --no-daemon dependencies > /dev/null
 COPY api/src ./src
+# processResources puts the event and LLM schemas on the classpath from ../contracts.
+COPY contracts/events /contracts/events
+COPY contracts/llm /contracts/llm
 RUN ./gradlew --no-daemon bootJar -x test \
  && cp build/libs/api-*.jar /app.jar
 

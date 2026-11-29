@@ -1,5 +1,6 @@
-// Package httpapi serves the worker's HTTP endpoints: POST /v1/generate (the
-// synchronous generation the API calls in Milestone 1), /healthz and /readyz.
+// Package httpapi serves the worker's HTTP endpoints: /healthz, /readyz and,
+// only when enabled for development, POST /v1/generate (a whole-course
+// provider smoke test; the API does not call it from Milestone 2 on).
 package httpapi
 
 import (
@@ -32,14 +33,36 @@ type errorBody struct {
 	Usage generate.Usage `json:"usage"`
 }
 
-// New returns the worker's handler. Readiness means the contracts are loaded
-// and compiled and the provider is configured; both are checked before the
-// server starts, so a serving worker is ready.
-func New(gen Generator, set *contracts.Set, timeout time.Duration, log *slog.Logger) http.Handler {
+// Options configure the handler.
+type Options struct {
+	// Ready is the readiness check behind /readyz. Contracts and provider are
+	// checked before the server starts; Ready adds what can change at run
+	// time (the Kafka consumer having joined its group).
+	Ready func() error
+	// Generator, when non-nil, enables the dev-only POST /v1/generate.
+	Generator Generator
+	Contracts *contracts.Set
+	Timeout   time.Duration
+	Log       *slog.Logger
+}
+
+// New returns the worker's handler.
+func New(o Options) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/healthz", health.Handler())
-	mux.Handle("/readyz", health.Handler())
-	mux.HandleFunc("POST /v1/generate", func(w http.ResponseWriter, r *http.Request) {
+	ready := o.Ready
+	if ready == nil {
+		ready = func() error { return nil }
+	}
+	mux.Handle("/readyz", health.Readiness(ready))
+	if o.Generator != nil {
+		mux.Handle("POST /v1/generate", generateHandler(o.Generator, o.Contracts, o.Timeout, o.Log))
+	}
+	return mux
+}
+
+func generateHandler(gen Generator, set *contracts.Set, timeout time.Duration, log *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes+1))
 		if err != nil || len(body) > maxRequestBytes {
 			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "request body unreadable or larger than 64 KiB", generate.Usage{})
@@ -72,7 +95,6 @@ func New(gen Generator, set *contracts.Set, timeout time.Duration, log *slog.Log
 		log.Info("generation succeeded", "topicNorm", req.TopicNorm, "calls", len(resp.Usage.Calls), "elapsed", time.Since(start))
 		writeJSON(w, http.StatusOK, resp)
 	})
-	return mux
 }
 
 // status maps an error class to an HTTP status. Model and provider problems

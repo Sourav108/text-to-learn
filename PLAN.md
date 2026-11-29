@@ -191,7 +191,7 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 - **Auth:** the client uses `@microsoft/fetch-event-source`, which can send `Authorization: Bearer`, unlike native `EventSource`.
 - **Snapshot on connect:** the first event is a `snapshot` built from Postgres (job status, counts, per-lesson status), followed by deltas (`lesson.completed`, `lesson.failed`, `job.status`). Reconnects never depend on replay. Event ids are still sent. If the job is already terminal, the server sends the snapshot and `job.finished`, then closes.
 - **15-second keep-alive:** a `: ping` comment every 15s keeps the stream alive through Cloudflare's idle timeout. The server also sends `retry: 3000`, `X-Accel-Buffering: no` and `Cache-Control: no-cache`, sets an explicit `SseEmitter` timeout of 30 minutes, and turns on virtual threads.
-- **Multiple API replicas:** the replica that consumes a Kafka result writes to Postgres, then runs `PUBLISH job:{id}` on Redis. Every replica subscribes and forwards to its own connected clients.
+- **Fan-out:** in Milestone 2 the API runs as one replica and fans events out to its connected clients in process. **From Milestone 4** (when the API gets a Redis client), multiple replicas work like this: the replica that consumes a Kafka result writes to Postgres, then runs `PUBLISH job:{id}` on Redis. Every replica subscribes and forwards to its own connected clients.
 
 ### Health probes
 - **API:**
@@ -418,7 +418,9 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
    - **Topic provisioning:** `deploy/kafka/topics.txt`, `create-topics.sh` (rejects `_`), and the compose `kafka-init` service.
    - **Event versioning check** in every consumer: unknown `schemaVersion` → DLQ, no retry, error log.
    - Worker `/readyz` adds the consumer-group-joined condition.
-3. **Reliability:** validation and repair pipeline, retries with jitter, global per-provider limiter, a circuit breaker per provider, **Groq adapter (strict-mode capability profile) and Gemini → Groq failover**, DLQ + replay (all four `.dlq` topics), sweeper, graceful shutdown, manual `provider-smoke.yml` workflow. Kill-worker chaos test running in CI.
+   - **Part A (in review, 2026-11-29, branch `m2-async-a`):** topic provisioning; V3 `outbox` table and relay (QUEUED → OUTLINING on publish); worker consumer group for `course.requested` → `course.outlined`, with commit-after-publish, DLQ for invalid and unknown-version events, and `/readyz` gated on the group join; API consumer for `course.outlined` (modules, QUEUED lessons, `lesson.requested` fan-out in one transaction) with the same DLQ rules. The API's pipeline mode stays **`sync` by default** so `main` still generates whole courses; `async` is complete up to fan-out and tested end to end in CI.
+   - **Part B (next):** worker `lesson.requested` → `lesson.completed`; API applies results and finalises jobs (COMPLETED/PARTIAL); SSE with in-process fan-out; `async` becomes the only mode (sync path and the API's worker HTTP client removed; compose turns `DEV_GENERATE_ENDPOINT` off); async e2e covers whole courses.
+3. **Reliability:** `POST /jobs/{id}/cancel` (cancel flag, enrollment-only cancel for shared jobs), validation and repair pipeline, retries with jitter, global per-provider limiter, a circuit breaker per provider, **Groq adapter (strict-mode capability profile) and Gemini → Groq failover**, DLQ + replay (all four `.dlq` topics), sweeper, graceful shutdown, manual `provider-smoke.yml` workflow. Kill-worker chaos test running in CI.
 4. **Cost controls:** dedupe hit metrics, per-user bucket + daily quota (Bucket4j on Redis), `llm_calls` accounting, equivalent-cost report.
 5. **Deploy (before the UI):** Terraform + k3s + Cloudflare Tunnel + CI/CD (`deploy.yml`) + Prometheus/Grafana/OTel, the topic-provisioning `Job`, and liveness, readiness and startup probes as defined in [Health probes](#health-probes). This exposes arm64 and memory problems early, and observability exists before the numbers are needed.
 6. **Product surface + numbers:** minimal React UI, YouTube (one search per module, cached in Postgres), PDF export, k6 run against the fake provider, README with architecture diagram and measured results.
@@ -502,6 +504,23 @@ Cut from the top:
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-11-29: Milestone 2 part A**
+
+| Change | Why |
+|---|---|
+| API `ttl.pipeline.mode` (`TTL_PIPELINE_MODE`): **`sync` (default) or `async`**. Kafka beans (relay, listeners, DLQ handler) exist only in async mode; sync mode never connects to Kafka | Part A ends at lesson fan-out, so async cannot finish a course yet. Keeping sync as the default keeps `main` working between parts A and B; part B makes async the only mode. |
+| The relay sets **QUEUED → OUTLINING** when it publishes `course.requested`, in the transaction that marks the row published. The outline handler accepts a job in QUEUED **or** OUTLINING | Decision 1: QUEUED means "not yet handed to Kafka". A fast worker can return the outline before the relay's transaction commits, so QUEUED must be accepted; the relay's update is conditional and leaves a job that moved on alone. |
+| Outline handling is idempotent through the conditional job transition (`... AND status IN ('QUEUED','OUTLINING')`, also matching `course_id`); duplicates, late events for a failed job, and events for another course's job change nothing | The plan's rule for every transition, applied to the outline step. |
+| The API validates every consumed event against `contracts/events` (on its classpath through `processResources`), after the `schemaVersion` check. Invalid events go straight to the DLQ with `error_class=INVALID_EVENT`; other failures are tried 4 times with backoff, then dead-lettered (`PROCESSING_ERROR`) | Same poison-record policy as the worker: a record that can never be processed must not block its partition. |
+| Worker `CONSUMER_CONCURRENCY`: partitions processed at once (default 12 with the fake provider). **Real providers must use 1**: startup fails otherwise | Decision 3: no rate limiter until M3, and a burst of parallel calls exceeds Flash-Lite's ~15 RPM. |
+| Worker `POST /v1/generate` only with **`DEV_GENERATE_ENDPOINT=true`** (off by default); kept as a whole-course provider smoke test | Decision 5: the API must not depend on it. Until part B removes the sync path, compose turns it on because the API's sync mode still calls it. |
+| SSE fan-out is **in process** until M4; Redis pub/sub across replicas arrives with the API's Redis client | Decision 2: M2 runs one API replica, and the API has no Redis client before Bucket4j (M4). |
+| Cancel endpoint moved to **M3** | Decision 4: it was in the state machine but not in the M2 list. |
+| Token-usage logging stays as it is: `usage` is still sent in `course.outlined` (the contract requires it) and the API only logs totals; no `llm_calls` table yet (M4) | A few courses a day do not need accounting yet. |
+| Published outbox rows are deleted after **7 days** (`ttl.outbox.retention`), hourly, in batches; V3 adds a partial index on `published_at` | The outbox otherwise grows forever. Seven days matches the source topics' Kafka retention. |
+| Worker DLQ records also carry `source_topic`, `source_partition` and `source_offset`; API DLQ records carry `consumer=api` | Replay (M3) needs to know where a record came from and which side dead-lettered it. |
+| `docker compose up --wait` does not wait for the one-shot `kafka-init` when no service depends on it; the apps (and CI) depend on it with `service_completed_successfully` | Found while testing: with only the infra services, `--wait` returns while `kafka-init` is still running. |
 
 **2026-11-29: Gemini free-tier limits corrected**
 

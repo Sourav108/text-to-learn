@@ -12,6 +12,7 @@ import java.util.UUID;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 /** Shared courses with their modules and lessons. */
@@ -136,6 +137,95 @@ public class CourseRepository {
     if (updated != 1) {
       throw new IllegalStateException("course " + courseId + " is no longer GENERATING");
     }
+  }
+
+  /** A lesson created from an outline, with what its {@code lesson.requested} needs. */
+  public record QueuedLesson(
+      UUID id,
+      String moduleTitle,
+      List<String> moduleObjectives,
+      String title,
+      List<String> siblingTitles) {
+
+    public QueuedLesson {
+      moduleObjectives = List.copyOf(moduleObjectives);
+      siblingTitles = List.copyOf(siblingTitles);
+    }
+  }
+
+  /** The course's title and prompt version after its outline was stored. */
+  public record OutlinedCourse(String title, int promptVersion, List<QueuedLesson> lessons) {
+    public OutlinedCourse {
+      lessons = List.copyOf(lessons);
+    }
+  }
+
+  /**
+   * Stores a validated outline (contracts/llm/course-outline) for a GENERATING course: its title
+   * and description, and its modules and lessons, with every lesson QUEUED (attempt 1). Positions
+   * are array order, 1-based. Modules left from an earlier attempt are replaced.
+   *
+   * @throws IllegalStateException if the course is not GENERATING
+   */
+  public OutlinedCourse saveOutline(UUID courseId, JsonNode outline) {
+    Integer promptVersion =
+        jdbc.sql(
+                """
+                UPDATE courses
+                SET title = :title, description = :description, updated_at = now()
+                WHERE id = :id AND status = 'GENERATING'
+                RETURNING prompt_version
+                """)
+            .param("id", courseId)
+            .param("title", outline.path("title").asString())
+            .param("description", outline.path("description").asString())
+            .query(Integer.class)
+            .optional()
+            .orElseThrow(
+                () -> new IllegalStateException("course " + courseId + " is not GENERATING"));
+
+    jdbc.sql("DELETE FROM modules WHERE course_id = :id").param("id", courseId).update();
+    List<QueuedLesson> queued = new ArrayList<>();
+    int modulePosition = 0;
+    for (JsonNode module : outline.path("modules")) {
+      UUID moduleId = UuidV7.next();
+      List<String> objectives = json.treeToValue(module.path("objectives"), STRING_LIST);
+      String moduleTitle = module.path("title").asString();
+      jdbc.sql(
+              """
+              INSERT INTO modules (id, course_id, position, title, objectives, video_query)
+              VALUES (:id, :course, :position, :title, CAST(:objectives AS jsonb), :videoQuery)
+              """)
+          .param("id", moduleId)
+          .param("course", courseId)
+          .param("position", ++modulePosition)
+          .param("title", moduleTitle)
+          .param("objectives", json.writeValueAsString(objectives))
+          .param("videoQuery", module.path("videoQuery").asString())
+          .update();
+
+      List<String> titles = new ArrayList<>();
+      module.path("lessons").forEach(l -> titles.add(l.path("title").asString()));
+      for (int l = 0; l < titles.size(); l++) {
+        UUID lessonId = UuidV7.next();
+        jdbc.sql(
+                """
+                INSERT INTO lessons (id, module_id, course_id, position, title, status,
+                                     attempts, queued_at)
+                VALUES (:id, :module, :course, :position, :title, 'QUEUED', 1, now())
+                """)
+            .param("id", lessonId)
+            .param("module", moduleId)
+            .param("course", courseId)
+            .param("position", l + 1)
+            .param("title", titles.get(l))
+            .update();
+        List<String> siblings = new ArrayList<>(titles);
+        siblings.remove(l);
+        queued.add(new QueuedLesson(lessonId, moduleTitle, objectives, titles.get(l), siblings));
+      }
+    }
+    return new OutlinedCourse(outline.path("title").asString(), promptVersion, queued);
   }
 
   public void markFailed(UUID courseId) {

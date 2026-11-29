@@ -24,9 +24,32 @@ const (
 	GenerateRequest  = "http/generate-request.schema.json"
 	GenerateResponse = "http/generate-response.schema.json"
 	GenerateError    = "http/generate-error.schema.json"
+	CourseRequested  = "events/course.requested.schema.json"
+	CourseOutlined   = "events/course.outlined.schema.json"
+	LessonRequested  = "events/lesson.requested.schema.json"
+	LessonCompleted  = "events/lesson.completed.schema.json"
 )
 
-var required = []string{CourseOutline, LessonContent, GenerateRequest, GenerateResponse, GenerateError}
+var required = []string{
+	CourseOutline, LessonContent, GenerateRequest, GenerateResponse, GenerateError,
+	CourseRequested, CourseOutlined, LessonRequested, LessonCompleted,
+}
+
+// ForEvent returns the contract of an event type ("course.requested", ...),
+// or "" if the type is unknown.
+func ForEvent(eventType string) string {
+	switch eventType {
+	case "course.requested":
+		return CourseRequested
+	case "course.outlined":
+		return CourseOutlined
+	case "lesson.requested":
+		return LessonRequested
+	case "lesson.completed":
+		return LessonCompleted
+	}
+	return ""
+}
 
 // Set holds the compiled schemas and the raw schema documents (used for
 // provider schema derivation).
