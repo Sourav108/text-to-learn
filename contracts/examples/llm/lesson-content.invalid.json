@@ -1,0 +1,69 @@
+{
+  "title": "Consumer groups",
+  "objectives": [
+    "Describe how partitions are assigned within a consumer group"
+  ],
+  "blocks": [
+    {
+      "type": "heading",
+      "text": "No level"
+    },
+    {
+      "type": "paragraph",
+      "text": "A consumer group lets several consumers share the work of reading a topic. Each partition is read by exactly one member of the group."
+    },
+    {
+      "type": "code",
+      "language": "bash",
+      "code": "kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group demo"
+    },
+    {
+      "type": "callout",
+      "variant": "tip",
+      "text": "More consumers than partitions leaves some consumers idle."
+    },
+    {
+      "type": "list",
+      "ordered": false,
+      "items": [
+        "One partition, one consumer per group",
+        "Rebalances move partitions between members"
+      ]
+    }
+  ],
+  "mcqs": [
+    {
+      "question": "How many consumers in one group read a given partition?",
+      "options": [
+        "Exactly one",
+        "All of them",
+        "Two",
+        "None"
+      ],
+      "answerIndex": 4,
+      "explanation": "Kafka assigns each partition to a single member of the group."
+    },
+    {
+      "question": "What happens with 6 consumers on a 3-partition topic?",
+      "options": [
+        "All 6 share each partition",
+        "3 consumers sit idle",
+        "Kafka adds partitions",
+        "The group fails"
+      ],
+      "answerIndex": 1,
+      "explanation": "There are only 3 partitions to assign, so 3 members get none."
+    },
+    {
+      "question": "What triggers a rebalance?",
+      "options": [
+        "A message is produced",
+        "A topic is read",
+        "A member joins or leaves",
+        "An offset is committed"
+      ],
+      "answerIndex": 2,
+      "explanation": "Membership changes cause partitions to be reassigned."
+    }
+  ]
+}

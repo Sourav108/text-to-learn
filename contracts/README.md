@@ -1,0 +1,30 @@
+# contracts
+
+The single source of truth for data that crosses a service boundary. Java (`api/`), Go (`worker/`) and later `web/` validate against these files instead of keeping their own copies.
+
+| Path | What it describes |
+|---|---|
+| `llm/course-outline.schema.json` | What the model must return for an outline request |
+| `llm/lesson-content.schema.json` | What the model must return for a lesson request |
+| `events/envelope.schema.json` | Fields every Kafka event carries |
+| `events/common.schema.json` | Shared `$defs` (uuid, provider, usage, error, range); definitions only |
+| `events/<topic>.schema.json` | One schema per Kafka topic: `course.requested`, `course.outlined`, `lesson.requested`, `lesson.completed` |
+| `examples/<dir>/<name>.{valid,invalid}.json` | One fixture that must pass and one that must fail, for each schema |
+
+All schemas use JSON Schema draft 2020-12. Their `$id`s sit under `https://text-to-learn.example/`, a reserved, non-resolvable domain: the `$id`s are identifiers, not URLs to fetch.
+
+The LLM schemas are self-contained (no `$ref`), so they can be adapted into each provider's structured-output schema format.
+
+## Check the fixtures
+
+```sh
+cd contracts
+npm ci
+npm run validate
+```
+
+The check fails if a fixture is missing, a valid fixture fails, an invalid fixture passes, or a fixture has no matching schema. CI runs it on every push.
+
+## Changing a contract
+
+Events carry `schemaVersion`. A change that breaks existing consumers needs a new version, and consumers must handle both versions during rollout.

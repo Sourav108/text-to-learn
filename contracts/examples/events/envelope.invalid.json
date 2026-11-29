@@ -1,0 +1,10 @@
+{
+  "eventId": "not-a-uuid",
+  "schemaVersion": 1,
+  "occurredAt": "2026-11-29T10:00:00Z",
+  "jobId": "01937a8e-0000-7000-8000-000000000001",
+  "courseId": "01937a8e-0000-7000-8000-000000000002",
+  "attempt": 0,
+  "type": "course.requested",
+  "payload": {}
+}

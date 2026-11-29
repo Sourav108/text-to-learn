@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://text-to-learn.example/contracts/events/lesson.requested.schema.json",
+  "title": "lesson.requested",
+  "description": "API (outbox) -> worker. Key: lessonId (spreads one course's lessons across partitions).",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "properties": {
+    "type": { "const": "lesson.requested" },
+    "schemaVersion": { "const": 1 },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lessonId", "courseTitle", "moduleTitle", "moduleObjectives", "lessonTitle", "siblingLessonTitles", "promptVersion", "isRegeneration", "revision"],
+      "properties": {
+        "lessonId": { "$ref": "common.schema.json#/$defs/uuid" },
+        "courseTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "moduleTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "moduleObjectives": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 200 } },
+        "lessonTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "siblingLessonTitles": {
+          "description": "Other lessons in the same module, so the model avoids overlap.",
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+        },
+        "promptVersion": { "type": "integer", "minimum": 1 },
+        "isRegeneration": { "type": "boolean" },
+        "revision": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

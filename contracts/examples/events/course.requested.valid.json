@@ -1,0 +1,25 @@
+{
+  "eventId": "01937a8e-1c2b-7d3e-9f40-5a6b7c8d9e0f",
+  "schemaVersion": 1,
+  "occurredAt": "2026-11-29T10:00:00Z",
+  "jobId": "01937a8e-0000-7000-8000-000000000001",
+  "courseId": "01937a8e-0000-7000-8000-000000000002",
+  "attempt": 1,
+  "type": "course.requested",
+  "payload": {
+    "topic": "Intro to Kafka!",
+    "topicNorm": "intro to kafka",
+    "promptVersion": 1,
+    "constraints": {
+      "modules": {
+        "min": 3,
+        "max": 6
+      },
+      "lessonsPerModule": {
+        "min": 3,
+        "max": 5
+      }
+    },
+    "preferredProvider": "gemini"
+  }
+}

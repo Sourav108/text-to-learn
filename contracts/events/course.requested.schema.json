@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://text-to-learn.example/contracts/events/course.requested.schema.json",
+  "title": "course.requested",
+  "description": "API (outbox) -> worker. Key: courseId. Asks a worker to generate the outline.",
+  "allOf": [{ "$ref": "envelope.schema.json" }],
+  "properties": {
+    "type": { "const": "course.requested" },
+    "schemaVersion": { "const": 1 },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["topic", "topicNorm", "promptVersion", "constraints", "preferredProvider"],
+      "properties": {
+        "topic": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "topicNorm": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "promptVersion": { "type": "integer", "minimum": 1 },
+        "constraints": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["modules", "lessonsPerModule"],
+          "properties": {
+            "modules": { "$ref": "common.schema.json#/$defs/range" },
+            "lessonsPerModule": { "$ref": "common.schema.json#/$defs/range" }
+          }
+        },
+        "preferredProvider": { "$ref": "common.schema.json#/$defs/provider" }
+      }
+    }
+  }
+}

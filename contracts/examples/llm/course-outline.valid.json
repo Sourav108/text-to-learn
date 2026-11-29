@@ -1,0 +1,63 @@
+{
+  "title": "Introduction to Kafka",
+  "description": "A practical introduction to Apache Kafka: topics, partitions, producers, consumers and consumer groups.",
+  "modules": [
+    {
+      "title": "Kafka fundamentals",
+      "objectives": [
+        "Explain what a topic and a partition are"
+      ],
+      "videoQuery": "kafka topics partitions explained",
+      "lessons": [
+        {
+          "title": "What Kafka is for"
+        },
+        {
+          "title": "Topics and partitions"
+        },
+        {
+          "title": "Brokers and replication"
+        }
+      ]
+    },
+    {
+      "title": "Producing messages",
+      "objectives": [
+        "Send keyed messages with idempotent producers"
+      ],
+      "videoQuery": "kafka producer tutorial",
+      "lessons": [
+        {
+          "title": "Producer basics"
+        },
+        {
+          "title": "Message keys and ordering"
+        },
+        {
+          "title": "Idempotent producers"
+        }
+      ]
+    },
+    {
+      "title": "Consuming messages",
+      "objectives": [
+        "Run a consumer group and reason about rebalances"
+      ],
+      "videoQuery": "kafka consumer groups rebalancing",
+      "lessons": [
+        {
+          "title": "Consumer basics"
+        },
+        {
+          "title": "Consumer groups"
+        },
+        {
+          "title": "Offsets and commits"
+        },
+        {
+          "title": "Rebalancing"
+        }
+      ]
+    }
+  ]
+}
