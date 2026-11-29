@@ -7,6 +7,7 @@ import io.github.sourav108.texttolearn.event.EventFactory;
 import io.github.sourav108.texttolearn.event.Topics;
 import io.github.sourav108.texttolearn.generation.GenerationProperties;
 import io.github.sourav108.texttolearn.job.JobRepository;
+import io.github.sourav108.texttolearn.job.StaleJobGuard;
 import io.github.sourav108.texttolearn.outbox.OutboxRepository;
 import java.util.Optional;
 import java.util.UUID;
@@ -29,6 +30,7 @@ public class CourseService {
   private final EnrollmentRepository enrollments;
   private final IdempotencyRepository idempotency;
   private final JobRepository jobs;
+  private final StaleJobGuard staleJobs;
   private final OutboxRepository outbox;
   private final EventFactory events;
   private final GenerationProperties generation;
@@ -40,6 +42,7 @@ public class CourseService {
       EnrollmentRepository enrollments,
       IdempotencyRepository idempotency,
       JobRepository jobs,
+      StaleJobGuard staleJobs,
       OutboxRepository outbox,
       EventFactory events,
       GenerationProperties generation,
@@ -49,6 +52,7 @@ public class CourseService {
     this.enrollments = enrollments;
     this.idempotency = idempotency;
     this.jobs = jobs;
+    this.staleJobs = staleJobs;
     this.outbox = outbox;
     this.events = events;
     this.generation = generation;
@@ -96,7 +100,13 @@ public class CourseService {
       result = startNewJob(userId, courseId, topic);
     } else {
       CourseRepository.CourseRef existing = courses.lockByTopic(topic.hash(), pv);
-      if ("FAILED".equals(existing.status()) && courses.resetFailed(existing.id())) {
+      String status = existing.status();
+      // Joining a stuck generation would hand this user a job that never finishes: past
+      // ttl.jobs.max-age it is failed here, in this transaction, and retried below.
+      if ("GENERATING".equals(status) && staleJobs.resolve(jobs.latestCourseJob(existing.id()))) {
+        status = "FAILED";
+      }
+      if ("FAILED".equals(status) && courses.resetFailed(existing.id())) {
         result = startNewJob(userId, existing.id(), topic);
         // Everyone already enrolled follows the new job, not the failed one.
         enrollments.repointCourse(existing.id(), result.jobId());

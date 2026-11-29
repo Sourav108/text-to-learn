@@ -64,6 +64,10 @@ ttl:
     send-timeout: PT35S     # > producer delivery.timeout.ms
     retention: P7D          # published rows are deleted after this
     cleanup-interval: PT1H
+  jobs:
+    # A job not finished this long after creation is failed when next read (stuck-job bound until
+    # the Milestone 3 sweeper; queue time counts, so keep it well above a busy day's backlog).
+    max-age: ${TTL_JOB_MAX_AGE:PT1H}
   sse:
     keep-alive: PT15S   # ': ping' after this much idle time (Cloudflare's idle timeout is longer)
     timeout: PT30M      # longest a stream stays open; the client reconnects and gets a snapshot

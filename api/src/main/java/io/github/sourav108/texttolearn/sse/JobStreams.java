@@ -13,8 +13,9 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
  * Opens SSE streams, one virtual thread each, and closes them all when the API shuts down.
  *
  * <p>It stops in the default (latest-stopping-first) lifecycle phase, before the web server's
- * graceful shutdown, so open streams (up to 30 minutes long) never hold shutdown up. Clients
- * reconnect, to another replica if needed, and get a fresh snapshot.
+ * graceful shutdown, so open streams (up to 30 minutes long) never hold shutdown up. Each stream
+ * gets a {@code server.shutdown} event first; clients reconnect, to another replica if needed, and
+ * get a fresh snapshot.
  */
 @Component
 public class JobStreams implements SmartLifecycle {
@@ -67,7 +68,8 @@ public class JobStreams implements SmartLifecycle {
   @Override
   public void stop() {
     running = false;
-    open.forEach(JobStream::close);
+    // A distinct server.shutdown event, so clients reconnect instead of treating it as the end.
+    open.forEach(JobStream::shutdown);
     threads.shutdown();
   }
 

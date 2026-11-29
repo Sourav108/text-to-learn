@@ -1,5 +1,6 @@
 package io.github.sourav108.texttolearn.job;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -105,6 +106,26 @@ public class JobRepository {
             .param("error", truncate(error))
             .update()
         == 1;
+  }
+
+  /**
+   * QUEUED, OUTLINING or GENERATING → FAILED if the job was created more than {@code maxAge} ago.
+   *
+   * @return the job's course if this call failed it
+   */
+  public Optional<UUID> failIfOlderThan(UUID jobId, Duration maxAge) {
+    return jdbc.sql(
+            """
+            UPDATE jobs SET status = 'FAILED', error = :error, finished_at = now()
+            WHERE id = :id AND status IN ('QUEUED', 'OUTLINING', 'GENERATING')
+              AND created_at < now() - make_interval(secs => :seconds)
+            RETURNING course_id
+            """)
+        .param("id", jobId)
+        .param("seconds", maxAge.toSeconds())
+        .param("error", "TIMED_OUT: not finished within " + maxAge + " of creation")
+        .query(UUID.class)
+        .optional();
   }
 
   private static String truncate(String error) {

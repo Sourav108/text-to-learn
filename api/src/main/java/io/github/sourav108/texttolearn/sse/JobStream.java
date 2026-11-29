@@ -30,15 +30,22 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
  *       doneLessons, failedLessons}};
  *   <li>{@code job.status}: a {@link JobSnapshot} after the job's status changed (the outline step
  *       adds the lessons);
- *   <li>{@code job.finished}: {@code {status}} once the job is terminal, then the stream closes.
+ *   <li>{@code job.finished}: {@code {status}} once the job is terminal, then the stream closes;
+ *   <li>{@code server.shutdown}: {@code {reason: "SHUTDOWN"}} when this API instance is going away,
+ *       then the stream closes. The job is <em>not</em> finished: the client reconnects (after
+ *       {@code retry}) and gets a fresh snapshot.
  * </ul>
  *
- * Idle streams get a {@code : ping} comment every {@code keepAlive}.
+ * Only {@code job.finished} means the job is over; a stream that closes without it (shutdown,
+ * timeout, network) should be reconnected.
+ *
+ * <p>Idle streams get a {@code : ping} comment every {@code keepAlive}.
  */
 final class JobStream implements JobEventBus.Subscriber {
 
   private static final Logger log = LoggerFactory.getLogger(JobStream.class);
   private static final Object CLOSE = new Object();
+  private static final Object SHUTDOWN = new Object();
 
   /** Data of a lesson delta. */
   record LessonDelta(
@@ -46,6 +53,9 @@ final class JobStream implements JobEventBus.Subscriber {
 
   /** Data of {@code job.finished}. */
   record Finished(String status) {}
+
+  /** Data of {@code server.shutdown}. */
+  record Closing(String reason) {}
 
   private final UUID jobId;
   private final SseEmitter emitter;
@@ -74,9 +84,14 @@ final class JobStream implements JobEventBus.Subscriber {
     queue.offer(event);
   }
 
-  /** Ends the stream (client gone, timeout, or the API shutting down). */
+  /** Ends the stream without a message (client gone, timeout). */
   void close() {
     queue.offer(CLOSE);
+  }
+
+  /** Tells the client this instance is going away, then ends the stream. */
+  void shutdown() {
+    queue.offer(SHUTDOWN);
   }
 
   /** Streams until the job finishes or the stream is closed. */
@@ -91,6 +106,14 @@ final class JobStream implements JobEventBus.Subscriber {
         if (item == null) {
           emitter.send(SseEmitter.event().comment(" ping"));
         } else if (item == CLOSE) {
+          emitter.complete();
+          return;
+        } else if (item == SHUTDOWN) {
+          emitter.send(
+              SseEmitter.event()
+                  .id(String.valueOf(nextId++))
+                  .name("server.shutdown")
+                  .data(new Closing("SHUTDOWN"), MediaType.APPLICATION_JSON));
           emitter.complete();
           return;
         } else if (!handle((JobEvent) item)) {

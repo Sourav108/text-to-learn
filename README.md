@@ -67,7 +67,7 @@ Tests start their own Postgres and Kafka (with the topics from `topics.txt`) wit
 | `POST /courses` | Bearer, header `Idempotency-Key` (kept 24h) | Body `{"topic": "..."}`. Returns `202 {jobId, courseId, deduplicated}`. Equivalent topics share one course; a failed course is retried by the next request. |
 | `GET /courses/{id}` | Bearer, enrolled users | Course structure, lesson summaries, and `currentJobId` (the job to follow) |
 | `GET /lessons/{id}` | Bearer, enrolled users | One lesson with its content (`contracts/llm/lesson-content`) |
-| `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts (`doneLessons` succeeded, `failedLessons` failed); `error` says why a job failed or is PARTIAL |
+| `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts (`doneLessons` succeeded, `failedLessons` failed); `error` says why a job failed or is PARTIAL. A job still running 1 hour after it was created (`TTL_JOB_MAX_AGE`) is failed with `TIMED_OUT` when read, so a lost lesson result cannot leave it running forever. |
 | `GET /jobs/{id}/events` | Bearer, requester or enrolled users | SSE progress stream, see below |
 | `GET /actuator/health/{liveness,readiness}` | none | Probes; readiness includes Postgres |
 
@@ -81,6 +81,9 @@ Errors are RFC 9457 problem details (`application/problem+json`).
 | `job.status` | same as `snapshot` | The job's status changed (QUEUED → OUTLINING → GENERATING → terminal). Lessons appear with GENERATING. |
 | `lesson.completed` / `lesson.failed` | `{lessonId, status, totalLessons, doneLessons, failedLessons}` | A lesson finished |
 | `job.finished` | `{status}` | The job is COMPLETED, PARTIAL, FAILED or CANCELLED; the server then closes the stream |
+| `server.shutdown` | `{reason: "SHUTDOWN"}` | This API instance is shutting down; the server then closes the stream. The job is **not** finished: reconnect. |
+
+**Only `job.finished` means the job is over.** Any other close (`server.shutdown`, the 30-minute timeout, a network drop) means reconnect, after the `retry` delay; the new stream starts with a fresh snapshot.
 
 Idle streams get a `: ping` comment every 15 s (`ttl.sse.keep-alive`), and close after 30 minutes. Responses carry `Cache-Control: no-cache` and `X-Accel-Buffering: no`. Treat `snapshot` and `job.status` as replacing your state and the lesson events as patches. The server never sends a delta that the snapshot already contained, so a reconnect only needs the new snapshot. Browsers need a fetch-based client (for example `@microsoft/fetch-event-source`) to send the bearer token. Try it with curl:
 

@@ -1,6 +1,7 @@
 package io.github.sourav108.texttolearn.course;
 
 import io.github.sourav108.texttolearn.common.ApiException;
+import io.github.sourav108.texttolearn.job.StaleJobGuard;
 import io.github.sourav108.texttolearn.user.CurrentUser;
 import java.net.URI;
 import java.util.UUID;
@@ -24,12 +25,17 @@ public class CourseController {
 
   private final CourseService service;
   private final CourseRepository courses;
+  private final StaleJobGuard staleJobs;
   private final CurrentUser currentUser;
 
   public CourseController(
-      CourseService service, CourseRepository courses, CurrentUser currentUser) {
+      CourseService service,
+      CourseRepository courses,
+      StaleJobGuard staleJobs,
+      CurrentUser currentUser) {
     this.service = service;
     this.courses = courses;
+    this.staleJobs = staleJobs;
     this.currentUser = currentUser;
   }
 
@@ -53,8 +59,12 @@ public class CourseController {
 
   @GetMapping("/courses/{id}")
   CourseView get(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
-    return courses
-        .findForUser(id, currentUser.id(jwt))
-        .orElseThrow(() -> ApiException.notFound("course"));
+    UUID user = currentUser.id(jwt);
+    CourseView course =
+        courses.findForUser(id, user).orElseThrow(() -> ApiException.notFound("course"));
+    if ("GENERATING".equals(course.status()) && staleJobs.resolve(course.currentJobId())) {
+      course = courses.findForUser(id, user).orElseThrow(() -> ApiException.notFound("course"));
+    }
+    return course;
   }
 }

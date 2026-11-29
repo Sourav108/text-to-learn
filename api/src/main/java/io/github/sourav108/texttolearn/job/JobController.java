@@ -14,16 +14,22 @@ import org.springframework.web.bind.annotation.RestController;
 public class JobController {
 
   private final JobRepository jobs;
+  private final StaleJobGuard staleJobs;
   private final CurrentUser currentUser;
 
-  public JobController(JobRepository jobs, CurrentUser currentUser) {
+  public JobController(JobRepository jobs, StaleJobGuard staleJobs, CurrentUser currentUser) {
     this.jobs = jobs;
+    this.staleJobs = staleJobs;
     this.currentUser = currentUser;
   }
 
   @GetMapping("/jobs/{id}")
   JobView get(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
-    return jobs.findVisible(id, currentUser.id(jwt))
-        .orElseThrow(() -> ApiException.notFound("job"));
+    UUID user = currentUser.id(jwt);
+    JobView job = jobs.findVisible(id, user).orElseThrow(() -> ApiException.notFound("job"));
+    if (staleJobs.resolve(id)) {
+      job = jobs.findVisible(id, user).orElseThrow(() -> ApiException.notFound("job"));
+    }
+    return job;
   }
 }
