@@ -1,9 +1,18 @@
 #!/usr/bin/env bash
-# End-to-end test against the running compose stack (apps profile + e2e override):
-# POST /courses through the API to the real Go worker (fake provider), then check the
-# course is stored and every lesson is served with contract-valid content.
+# End-to-end test against the running compose stack (apps profile + e2e override), with the
+# real Go worker and the fake LLM provider:
 #
-# Needs curl, jq, node (with `npm ci` done in contracts/) and the keys from `jwt.sh keys`.
+#   POST /courses -> outbox -> course.requested -> worker -> course.outlined -> API
+#   -> lesson.requested (one per lesson) -> worker -> lesson.completed -> API
+#
+# The client side is what a browser would do: POST the topic, follow GET /jobs/{id}/events
+# (SSE) until the job finishes, then read every lesson. Also checks the stored rows, that
+# every served lesson matches contracts/llm/lesson-content, that a reconnect after the end
+# gets the final state from its snapshot, and access control.
+#
+# FAKE_LATENCY (CI: 500ms) controls how long each lesson takes, so the stream sees lessons
+# finish one by one. Needs curl, jq, node (with `npm ci` done in contracts/) and the keys
+# from `jwt.sh keys`.
 set -euo pipefail
 
 E2E="$(cd "$(dirname "$0")" && pwd)"
@@ -15,6 +24,7 @@ trap 'rm -rf "$OUT"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "--- $*"; }
+psql() { "${COMPOSE[@]}" exec -T postgres psql -U texttolearn -d texttolearn -tA -c "$1"; }
 
 # call METHOD PATH TOKEN [BODY] [IDEMPOTENCY_KEY] -> body in $OUT/body, status echoed
 call() {
@@ -30,52 +40,111 @@ expect() { # expect STATUS METHOD PATH TOKEN [BODY] [KEY]
   [[ "$got" == "$want" ]] || fail "$1 $2: HTTP $got, want $want: $(head -c 500 "$OUT/body")"
 }
 
+# sse NAME JOB TOKEN MAX_SECONDS: follow the job's stream until the server closes it.
+# Writes $OUT/NAME.raw (the stream), $OUT/NAME.headers and $OUT/NAME.jsonl (one
+# {"event", "id", "data"} object per event; comments are dropped).
+sse() {
+  local name=$1 job=$2 token=$3 max=$4
+  curl -sSN --max-time "$max" -D "$OUT/$name.headers" -o "$OUT/$name.raw" \
+    -H "Authorization: Bearer $token" -H 'Accept: text/event-stream' "$API/jobs/$job/events" \
+    || fail "SSE stream for job $job did not end within ${max}s (curl exit $?)"
+  tr -d '\r' < "$OUT/$name.raw" | awk '
+    function field(prefix) { v = substr($0, length(prefix) + 1); sub(/^ /, "", v); return v }
+    /^event:/ { ev = field("event:") }
+    /^id:/    { id = field("id:") }
+    /^data:/  { data = field("data:") }
+    /^$/      { if (ev != "" || data != "") printf "{\"event\":\"%s\",\"id\":\"%s\",\"data\":%s}\n", ev, id, (data == "" ? "null" : data);
+                ev = ""; id = ""; data = "" }
+  ' > "$OUT/$name.jsonl"
+}
+
 run_id="$(date +%s)-$RANDOM"
 alice=$("$E2E/jwt.sh" token "e2e|alice-$run_id")
 bob=$("$E2E/jwt.sh" token "e2e|bob-$run_id")
+carol=$("$E2E/jwt.sh" token "e2e|carol-$run_id")
 topic="Kafka consumer groups e2e $run_id"
 
 step "auth: anonymous and wrongly signed requests are rejected"
 expect 401 GET /courses/00000000-0000-0000-0000-000000000000 ""
 expect 401 GET /courses/00000000-0000-0000-0000-000000000000 "${alice%.*}.AAAA"
+expect 401 GET /jobs/00000000-0000-0000-0000-000000000000/events ""
 
-step "POST /courses: '$topic'"
+step "POST /courses: '$topic' returns 202 at once"
 start=$(date +%s)
 expect 202 POST /courses "$alice" "$(jq -cn --arg t "$topic" '{topic: $t}')" "e2e-$run_id"
 job_id=$(jq -er .jobId "$OUT/body")
 course_id=$(jq -er .courseId "$OUT/body")
 [[ "$(jq -r .deduplicated "$OUT/body")" == false ]] || fail "new topic was deduplicated"
-echo "job=$job_id course=$course_id ($(( $(date +%s) - start ))s)"
+echo "job=$job_id course=$course_id"
 
-step "GET /jobs/{id}: COMPLETED"
+step "GET /jobs/{id}/events: follow the stream until the job finishes"
+sse follow "$job_id" "$alice" 180
+echo "stream ended after $(( $(date +%s) - start ))s with $(wc -l < "$OUT/follow.jsonl" | tr -d ' ') events:"
+jq -r '[.event, (.data.job.status // .data.status // ""), (.data.doneLessons // .data.job.doneLessons // "" | tostring)] | join(" ")' \
+  "$OUT/follow.jsonl" | uniq -c | sed 's/^/  /'
+
+grep -qi '^content-type: text/event-stream' "$OUT/follow.headers" || fail "not text/event-stream: $(cat "$OUT/follow.headers")"
+grep -qi '^cache-control: no-cache' "$OUT/follow.headers" || fail "no Cache-Control: no-cache"
+grep -qi '^x-accel-buffering: no' "$OUT/follow.headers" || fail "no X-Accel-Buffering: no"
+grep -q '^retry: *3000' "$OUT/follow.raw" || fail "no 'retry: 3000' in the stream"
+
+events="$OUT/follow.jsonl"
+[[ "$(head -1 "$events" | jq -r .event)" == snapshot ]] || fail "first event is not a snapshot"
+[[ "$(tail -1 "$events" | jq -r '.event + ":" + .data.status')" == "job.finished:COMPLETED" ]] \
+  || fail "last event is not job.finished COMPLETED: $(tail -1 "$events")"
+[[ "$(tail -2 "$events" | head -1 | jq -r '.event + ":" + .data.job.status')" == "job.status:COMPLETED" ]] \
+  || fail "job.finished is not preceded by job.status COMPLETED"
+jq -se '
+  (map(.id) | length) == (map(.id) | unique | length)                                # unique ids
+  and ([.[] | select(.event == "lesson.completed") | .data.doneLessons]
+       | . as $d | length > 0 and ([range(1; length)] | all($d[.] > $d[. - 1])))    # progress only goes up
+  and ([.[] | select(.event == "lesson.failed")] | length) == 0' "$events" >/dev/null \
+  || fail "unexpected event sequence (duplicate ids, no lesson deltas, or progress going back)"
+final=$(tail -2 "$events" | head -1)
+total=$(jq -r .data.job.totalLessons <<<"$final")
+(( total >= 9 && total <= 30 )) || fail "totalLessons $total outside 9..30"
+# Every lesson is accounted for exactly once: SUCCEEDED in the last snapshot sent before its delta,
+# or reported by a lesson.completed delta.
+covered=$(jq -sr '
+  (map(select(.event == "snapshot" or .event == "job.status")) | map(select(.data.lessons | length > 0)) | first // {data: {lessons: []}}) as $s
+  | ([$s.data.lessons[] | select(.status == "SUCCEEDED") | .id] + [.[] | select(.event == "lesson.completed") | .data.lessonId])
+  | unique | length' "$events")
+[[ "$covered" == "$total" ]] || fail "$covered of $total lessons seen in snapshot + deltas"
+deltas=$(jq -s '[.[] | select(.event == "lesson.completed")] | length' "$events")
+echo "$deltas lesson.completed deltas, $total lessons, job COMPLETED"
+
+step "GET /jobs/{id} agrees with the stream"
 expect 200 GET "/jobs/$job_id" "$alice"
-jq -e '.status == "COMPLETED" and .error == null and .totalLessons > 0 and .doneLessons == .totalLessons' "$OUT/body" >/dev/null \
-  || fail "job not completed: $(cat "$OUT/body")"
-total=$(jq -r .totalLessons "$OUT/body")
+jq -e --argjson total "$total" '.status == "COMPLETED" and .error == null and .totalLessons == $total
+  and .doneLessons == $total and .failedLessons == 0' "$OUT/body" >/dev/null \
+  || fail "job: $(cat "$OUT/body")"
 
 step "GET /courses/{id}: READY, shape within the configured bounds"
 expect 200 GET "/courses/$course_id" "$alice"
 cp "$OUT/body" "$OUT/course.json"
 jq -e --argjson total "$total" '
-  .status == "READY"
+  .status == "READY" and .currentJobId != null
   and (.modules | length) >= 3 and (.modules | length) <= 6
   and all(.modules[]; (.lessons | length) >= 3 and (.lessons | length) <= 5)
   and ([.modules[].lessons[]] | length) == $total
-  and all(.modules[].lessons[]; .status == "SUCCEEDED")
-  and (.description | test("stub generator") | not)' "$OUT/course.json" >/dev/null \
+  and all(.modules[].lessons[]; .status == "SUCCEEDED")' "$OUT/course.json" >/dev/null \
   || fail "unexpected course: $(cat "$OUT/course.json")"
 
-step "Postgres: course and every lesson's content are stored"
-stored=$("${COMPOSE[@]}" exec -T postgres psql -U texttolearn -d texttolearn -tA -c \
-  "SELECT c.status || ':' || count(l.*) FROM courses c JOIN lessons l ON l.course_id = c.id
+step "Postgres: every lesson's content stored; every lesson.requested published"
+stored=$(psql "SELECT c.status || ':' || count(l.*) FROM courses c JOIN lessons l ON l.course_id = c.id
    WHERE c.id = '$course_id' AND l.status = 'SUCCEEDED' AND l.content IS NOT NULL
      AND l.content_schema_version = 1 GROUP BY c.status")
 [[ "$stored" == "READY:$total" ]] || fail "stored rows: '$stored', want 'READY:$total'"
+outbox=$(psql "SELECT count(*) || ':' || count(published_at) FROM outbox
+   WHERE topic = 'lesson.requested' AND payload ->> 'jobId' = '$job_id'")
+[[ "$outbox" == "$total:$total" ]] || fail "lesson.requested rows (all:published) = $outbox, want $total:$total"
 
-step "the real worker generated it (not the API's stub)"
-topic_norm=$(echo "$topic" | tr '[:upper:]' '[:lower:]')
-"${COMPOSE[@]}" logs worker | grep '"generation succeeded"' | grep -qF "\"topicNorm\":\"$topic_norm\"" \
-  || fail "no worker 'generation succeeded' log for topicNorm '$topic_norm'"
+step "the real worker generated the outline and every lesson"
+logs=$("${COMPOSE[@]}" logs --no-log-prefix worker)
+grep '"outline generated"' <<<"$logs" | grep -qF "\"jobId\":\"$job_id\"" \
+  || fail "no worker 'outline generated' log for job $job_id"
+generated=$(grep '"lesson generated"' <<<"$logs" | grep -cF "\"jobId\":\"$job_id\"" || true)
+(( generated >= total )) || fail "worker logged $generated 'lesson generated' for job $job_id, want $total"
 
 step "GET /lessons/{id}: every lesson is served with contract-valid content"
 i=0
@@ -97,13 +166,25 @@ node "$ROOT/contracts/scripts/check.mjs" llm/lesson-content.schema.json "$OUT"/l
 echo "$i lessons served and valid; first block of the first lesson:"
 jq -r '.blocks[0] | "  [\(.type)] \(.text // "")"' "$OUT/lesson-0.json"
 
-step "access control: bob is not enrolled until he requests the same topic"
+step "reconnect after the end: final state from the snapshot, then job.finished, then close"
+sse again "$job_id" "$alice" 10
+jq -se --argjson total "$total" '
+  length == 2
+  and .[0].event == "snapshot" and .[0].data.job.status == "COMPLETED"
+  and .[0].data.job.doneLessons == $total and all(.[0].data.lessons[]; .status == "SUCCEEDED")
+  and .[1].event == "job.finished"' "$OUT/again.jsonl" >/dev/null \
+  || fail "reconnect: $(cat "$OUT/again.jsonl")"
+
+step "access control: carol cannot stream the job; bob joins the shared course and can"
+expect 404 GET "/jobs/$job_id/events" "$carol"
 first_lesson=$(jq -r '.modules[0].lessons[0].id' "$OUT/course.json")
 expect 404 GET "/lessons/$first_lesson" "$bob"
 variant="  $(echo "$topic" | tr '[:lower:]' '[:upper:]')! "   # normalises to the same topic
 expect 202 POST /courses "$bob" "$(jq -cn --arg t "$variant" '{topic: $t}')" "e2e-bob-$run_id"
-jq -e --arg c "$course_id" '.deduplicated == true and .courseId == $c' "$OUT/body" >/dev/null \
-  || fail "bob's request did not join the shared course: $(cat "$OUT/body")"
+jq -e --arg c "$course_id" --arg j "$job_id" '.deduplicated == true and .courseId == $c and .jobId == $j' \
+  "$OUT/body" >/dev/null || fail "bob's request did not join the shared course: $(cat "$OUT/body")"
 expect 200 GET "/lessons/$first_lesson" "$bob"
+sse bob "$job_id" "$bob" 10
+[[ "$(tail -1 "$OUT/bob.jsonl" | jq -r .event)" == job.finished ]] || fail "bob's stream: $(cat "$OUT/bob.jsonl")"
 
-echo "PASS: end-to-end course generation through API -> worker (fake provider) -> Postgres -> GET /lessons"
+echo "PASS: async course generation API -> Kafka -> worker (fake provider) -> API, followed over SSE"

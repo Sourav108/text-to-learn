@@ -129,13 +129,9 @@ services:
       # authenticated calls return 401 until real values are set (see README).
       AUTH0_ISSUER_URI: ${AUTH0_ISSUER_URI:-https://auth0-not-configured.invalid/}
       AUTH0_AUDIENCE: ${AUTH0_AUDIENCE:-https://api.text-to-learn.local}
+      # POST /courses -> outbox -> Kafka -> worker -> Kafka -> API. The API never calls the
+      # worker directly, so it does not depend on it.
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
-      # sync (default until Milestone 2 part B): POST /courses calls the worker's
-      # POST /v1/generate. async: outbox -> course.requested -> worker -> course.outlined;
-      # part A stops at lesson fan-out (lessons stay QUEUED until part B).
-      TTL_PIPELINE_MODE: ${TTL_PIPELINE_MODE:-sync}
-      TTL_GENERATOR_MODE: worker
-      WORKER_URL: http://worker:8081
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
       interval: 10s
@@ -150,8 +146,6 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-      worker:
-        condition: service_healthy
 
   worker:
     profiles: ["apps"]
@@ -162,6 +156,7 @@ services:
       - "8081:8081"
     healthcheck:
       # Probes /readyz: contracts loaded, provider configured, consumer group joined.
+      # The worker serves no other HTTP: all work arrives over Kafka.
       test: ["CMD", "/worker", "-healthcheck"]
       interval: 10s
       timeout: 3s
@@ -173,7 +168,6 @@ services:
       # fake by default (no API key needed). For real calls set LLM_PROVIDER=gemini and
       # GEMINI_API_KEY in deploy/compose/.env (git-ignored). GEMINI_MODEL is optional:
       # empty means gemini-flash-lite-latest (the free tier's highest limits).
-      # With a real provider, LESSON_CONCURRENCY=1 keeps a course under ~15 RPM (see PLAN.md).
       # Real providers always consume one record at a time (CONSUMER_CONCURRENCY=1) until
       # the Milestone 3 rate limiter; the fake provider defaults to 12 partitions at once.
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
@@ -182,10 +176,6 @@ services:
       FAKE_LATENCY: ${FAKE_LATENCY:-200ms}
       KAFKA_BROKERS: kafka:19092
       CONSUMER_CONCURRENCY: ${CONSUMER_CONCURRENCY:-}
-      # Dev-only POST /v1/generate (whole-course provider smoke test). On in compose only
-      # because the API's sync mode still calls it; Milestone 2 part B turns it off here.
-      DEV_GENERATE_ENDPOINT: ${DEV_GENERATE_ENDPOINT:-true}
-      LESSON_CONCURRENCY: ${LESSON_CONCURRENCY:-4}
     depends_on:
       kafka-init:
         condition: service_completed_successfully
