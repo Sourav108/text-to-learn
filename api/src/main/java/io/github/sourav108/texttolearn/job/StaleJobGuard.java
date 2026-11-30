@@ -14,9 +14,10 @@ import org.springframework.transaction.annotation.Transactional;
  * Bounds stuck jobs until the Milestone 3 sweeper. If a lesson result is lost, nothing would ever
  * finish its job; instead, a non-terminal job that has made no progress for {@code
  * ttl.jobs.max-age} (default 1h) is resolved as FAILED when it is read. The clock ({@code
- * last_progress_at}) starts at pickup, when the relay publishes {@code course.requested} (QUEUED →
+ * last_progress_at}) starts at relay publish (the relay publishes {@code course.requested}: QUEUED →
  * OUTLINING), and restarts when the outline arrives (→ GENERATING) and at every lesson result, so
- * time before pickup does not count, and a job that is slowly but steadily getting results is not
+ * time before relay publish does not count (time waiting in Kafka for a worker
+ * does: the API never learns when a worker consumes a task), and a job that is slowly but steadily getting results is not
  * timed out. A job still QUEUED is measured from its creation. The reads are {@code GET
  * /jobs/{id}}, {@code GET /jobs/{id}/events}, {@code GET /courses/{id}}, and a {@code POST
  * /courses} that would join it. Its course becomes FAILED too, so the next request for the topic

@@ -67,7 +67,7 @@ Tests start their own Postgres and Kafka (with the topics from `topics.txt`) wit
 | `POST /courses` | Bearer, header `Idempotency-Key` (kept 24h) | Body `{"topic": "..."}`. Returns `202 {jobId, courseId, deduplicated}`. Equivalent topics share one course; a failed course is retried by the next request. |
 | `GET /courses/{id}` | Bearer, enrolled users | Course structure, lesson summaries, and `currentJobId` (the job to follow) |
 | `GET /lessons/{id}` | Bearer, enrolled users | One lesson with its content (`contracts/llm/lesson-content`) |
-| `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts (`doneLessons` succeeded, `failedLessons` failed); `error` says why a job failed or is PARTIAL. A running job with no progress for 1 hour (`TTL_JOB_MAX_AGE`; nothing since pickup, the outline or the last lesson result for that long, or, while still QUEUED, created that long ago) is failed with `TIMED_OUT` when read, so a lost lesson result cannot leave it running forever. |
+| `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts (`doneLessons` succeeded, `failedLessons` failed); `error` says why a job failed or is PARTIAL. A running job with no progress for 1 hour (`TTL_JOB_MAX_AGE`; nothing since relay publish, the outline or the last lesson result for that long, or, while still QUEUED, created that long ago) is failed with `TIMED_OUT` when read, so a lost lesson result cannot leave it running forever. |
 | `GET /jobs/{id}/events` | Bearer, requester or enrolled users | SSE progress stream, see below |
 | `GET /actuator/health/{liveness,readiness}` | none | Probes; readiness includes Postgres |
 
