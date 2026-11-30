@@ -4,6 +4,7 @@ import io.github.sourav108.texttolearn.common.ApiException;
 import io.github.sourav108.texttolearn.job.StaleJobGuard;
 import io.github.sourav108.texttolearn.user.CurrentUser;
 import java.net.URI;
+import java.util.List;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.springframework.http.ResponseEntity;
@@ -55,6 +56,12 @@ public class CourseController {
     CourseRequestResult result =
         service.requestCourse(currentUser.id(jwt), idempotencyKey, body.topic());
     return ResponseEntity.accepted().location(URI.create("/jobs/" + result.jobId())).body(result);
+  }
+
+  /** The caller's courses (enrollments), newest first. */
+  @GetMapping("/courses")
+  List<CourseSummary> list(@AuthenticationPrincipal Jwt jwt) {
+    return courses.listForUser(currentUser.id(jwt));
   }
 
   @GetMapping("/courses/{id}")
