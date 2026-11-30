@@ -79,6 +79,9 @@ jobs:
       MAX_ATTEMPTS: "10"
       RETRY_BASE_DELAY: 50ms
       RETRY_MAX_DELAY: 200ms
+      # Pace the fake through the worker's Redis rate limiter (10 calls/s per model), below what
+      # 12 partitions at 500ms would make, so the e2e sees calls wait for their slot.
+      FAKE_RPM: "600"
       # Base stack plus the e2e override: a static JWKS issuer the API trusts instead of Auth0.
       COMPOSE: >-
         docker compose -f deploy/compose/docker-compose.yml

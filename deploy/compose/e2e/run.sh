@@ -197,4 +197,37 @@ expect 200 GET "/lessons/$first_lesson" "$bob"
 sse bob "$job_id" "$bob" 10
 [[ "$(tail -1 "$OUT/bob.jsonl" | jq -r .event)" == job.finished ]] || fail "bob's stream: $(cat "$OUT/bob.jsonl")"
 
+step "llm_calls: every call of the job recorded once, with an estimated cost (fake price)"
+calls=$(psql "SELECT count(*) || ':' || count(*) FILTER (WHERE est_cost_usd > 0) || ':' || count(DISTINCT lesson_id)
+   || ':' || coalesce(sum(prompt_tokens + completion_tokens), 0) FROM llm_calls WHERE job_id = '$job_id'")
+IFS=: read -r n_calls n_priced n_lessons job_tokens <<<"$calls"
+echo "$n_calls calls ($n_priced priced) over $n_lessons lessons, $job_tokens tokens"
+(( n_calls >= total + 1 )) || fail "$n_calls calls recorded, want at least the outline + $total lessons"
+(( n_priced == n_calls && n_lessons == total && job_tokens > 0 )) || fail "llm_calls: $calls"
+
+step "GET /admin/cost-report: needs admin:reports; estimates labelled; bob's join counted as a dedupe hit"
+admin=$("$E2E/jwt.sh" token "e2e|admin-$run_id" admin:reports)
+expect 403 GET "/admin/cost-report" "$alice"
+from=$(jq -rn 'now - 3600 | todate')
+expect 200 GET "/admin/cost-report?from=$from&top=100" "$admin"
+jq -e --arg c "$course_id" --argjson tokens "$job_tokens" '
+  (.costBasis | startswith("ESTIMATE"))
+  and (.topCourses | map(select(.courseId == $c)) | .[0].tokens == $tokens and .[0].estimatedCostUsd > 0)
+  and .dedupe.deduplicated >= 1 and .dedupe.generated >= 1
+  and .dedupe.tokensSaved >= $tokens and .dedupe.estimatedCostSavedUsd > 0
+  and .dedupe.hitRate > 0' "$OUT/body" >/dev/null \
+  || fail "cost report: $(jq -c '{calls, dedupe, course: (.topCourses | map(select(.courseId == "'"$course_id"'")))}' "$OUT/body")"
+jq -c '{calls: .calls.calls, estimatedCostUsd: .calls.estimatedCostUsd, dedupe}' "$OUT/body"
+
+step "API health: Redis is a reported dependency, not a readiness gate"
+curl -fsS "$API/actuator/health/dependencies" >/dev/null || fail "dependencies (db, redis) not UP"
+
+if [[ "${FAKE_RPM:-0}" != 0 ]]; then
+  step "worker rate limiter (FAKE_RPM=$FAKE_RPM): calls were paced through Redis"
+  metrics=$(curl -fsS http://localhost:8081/metrics)
+  grep -E '^ttl_worker_rate_limit_' <<<"$metrics" || true
+  grep -qE '^ttl_worker_rate_limit_waits_total' <<<"$metrics" || fail "no call waited for a rate limiter slot"
+  ! grep -qE '^ttl_worker_rate_limit_fail_open_total' <<<"$metrics" || fail "the rate limiter failed open"
+fi
+
 echo "PASS: async course generation API -> Kafka -> worker (fake provider) -> API, followed over SSE"

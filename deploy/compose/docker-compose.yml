@@ -132,6 +132,8 @@ services:
       # POST /courses -> outbox -> Kafka -> worker -> Kafka -> API. The API never calls the
       # worker directly, so it does not depend on it.
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+      # Per-user rate limiting. Not a readiness dependency: it fails open without Redis.
+      REDIS_HOST: redis
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
       interval: 10s
@@ -191,6 +193,12 @@ services:
       RETRY_MAX_DELAY: ${RETRY_MAX_DELAY:-}
       KAFKA_BROKERS: kafka:19092
       CONSUMER_CONCURRENCY: ${CONSUMER_CONCURRENCY:-}
+      # Global per-provider rate limiter (fails open without Redis). Requests per minute per
+      # model; empty = 15 for Gemini, 30 for Groq, unpaced for the fake.
+      REDIS_ADDR: redis:6379
+      GEMINI_RPM: ${GEMINI_RPM:-}
+      GROQ_RPM: ${GROQ_RPM:-}
+      FAKE_RPM: ${FAKE_RPM:-}
     depends_on:
       kafka-init:
         condition: service_completed_successfully
