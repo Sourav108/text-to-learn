@@ -60,11 +60,34 @@ class StaleJobIT {
     courseId = body.get("courseId").asString();
   }
 
+  /** Moves only the job's creation back; its progress clock is left as it is. */
   private void age(Duration by) {
     jdbc.sql("UPDATE jobs SET created_at = now() - make_interval(secs => :secs) WHERE id = :id")
         .param("secs", by.toSeconds())
         .param("id", UUID.fromString(jobId))
         .update();
+  }
+
+  /** Waits until the relay has published course.requested and moved the job to OUTLINING. */
+  private void pickedUp() {
+    Await.until("job OUTLINING", () -> "OUTLINING".equals(stored("jobs", jobId)));
+  }
+
+  /** A job that was picked up and has made no progress since: creation and progress both aged. */
+  private void stalled(Duration by) {
+    if (!"GENERATING".equals(stored("jobs", jobId))) {
+      pickedUp();
+    }
+    age(by);
+    lastProgress(by);
+  }
+
+  private boolean progressedInTheLastMinute() {
+    return jdbc.sql(
+            "SELECT last_progress_at > now() - interval '1 minute' FROM jobs WHERE id = :id")
+        .param("id", UUID.fromString(jobId))
+        .query(Boolean.class)
+        .single();
   }
 
   private String stored(String table, String id) {
@@ -75,8 +98,9 @@ class StaleJobIT {
   }
 
   @Test
-  void aJobWithNoResultsCreatedLongerAgoThanTheMaxAgeIsFailedWhenRead() {
-    age(props.maxAge().plusMinutes(1));
+  void aJobInOutliningWhosePickupWasLongerAgoThanTheMaxAgeIsFailedWhenRead() {
+    stalled(props.maxAge().plusMinutes(1));
+    assertThat(stored("jobs", jobId)).isEqualTo("OUTLINING");
 
     JsonNode job = api.body(api.get("/jobs/" + jobId, alice));
 
@@ -88,7 +112,7 @@ class StaleJobIT {
 
   @Test
   void aYoungerJobIsLeftAlone() {
-    age(props.maxAge().minusMinutes(5));
+    stalled(props.maxAge().minusMinutes(5));
 
     assertThat(api.body(api.get("/jobs/" + jobId, alice)).get("status").asString())
         .isIn("QUEUED", "OUTLINING");
@@ -98,7 +122,7 @@ class StaleJobIT {
 
   @Test
   void readingTheCourseAlsoResolvesItsJob() {
-    age(props.maxAge().plusMinutes(1));
+    stalled(props.maxAge().plusMinutes(1));
 
     JsonNode course = api.body(api.get("/courses/" + courseId, alice));
 
@@ -108,7 +132,7 @@ class StaleJobIT {
 
   @Test
   void aStreamOnAStaleJobGetsTheFailureAndEnds() {
-    age(props.maxAge().plusMinutes(1));
+    stalled(props.maxAge().plusMinutes(1));
 
     try (SseClient stream = SseClient.connect(port, "/jobs/" + jobId + "/events", alice)) {
       Event snapshot = stream.next();
@@ -123,7 +147,7 @@ class StaleJobIT {
 
   @Test
   void aNewRequestForAStuckTopicRetriesItInsteadOfJoining() {
-    age(props.maxAge().plusMinutes(1));
+    stalled(props.maxAge().plusMinutes(1));
     String bob = TestJwts.valid("auth0|bob-" + UUID.randomUUID());
 
     JsonNode retry = api.body(api.postCourse(bob, UUID.randomUUID().toString(), topic));
@@ -136,6 +160,37 @@ class StaleJobIT {
     // Alice follows the new job too.
     assertThat(api.body(api.get("/courses/" + courseId, alice)).get("currentJobId").asString())
         .isEqualTo(retry.get("jobId").asString());
+  }
+
+  @Test
+  void aJobPickedUpRecentlyIsNotTimedOutEvenIfCreatedLongerAgoThanTheMaxAge() {
+    pickedUp();
+    // Created long ago (e.g. it waited for the relay), but handed to Kafka just now.
+    age(props.maxAge().multipliedBy(3));
+    assertThat(progressedInTheLastMinute()).as("pickup starts the clock").isTrue();
+
+    assertThat(api.body(api.get("/jobs/" + jobId, alice)).get("status").asString())
+        .isEqualTo("OUTLINING");
+    assertThat(api.body(api.get("/courses/" + courseId, alice)).get("status").asString())
+        .isEqualTo("GENERATING");
+  }
+
+  @Test
+  void aJobStillQueuedCreatedLongerAgoThanTheMaxAgeIsTimedOutFromCreationAsBefore() {
+    // The relay publishes at once here, so put the job back to how it is before pickup: a job
+    // whose course.requested has not been published yet (the outbox row stays published, so the
+    // relay does not touch it again).
+    pickedUp();
+    jdbc.sql("UPDATE jobs SET status = 'QUEUED', last_progress_at = NULL WHERE id = :id")
+        .param("id", UUID.fromString(jobId))
+        .update();
+    age(props.maxAge().plusMinutes(1));
+
+    JsonNode job = api.body(api.get("/jobs/" + jobId, alice));
+
+    assertThat(job.get("status").asString()).isEqualTo("FAILED");
+    assertThat(job.get("error").asString()).isEqualTo("TIMED_OUT: no progress for PT1H");
+    assertThat(stored("courses", courseId)).isEqualTo("FAILED");
   }
 
   /** Gets the job to GENERATING with the outline fixture (10 lessons); returns its lesson ids. */
@@ -181,14 +236,7 @@ class StaleJobIT {
     succeed(lessons.get(1), 2);
     // Created long ago (e.g. it waited in a backlog), but its last result was just now.
     age(props.maxAge().multipliedBy(3));
-    assertThat(
-            jdbc.sql(
-                    "SELECT last_progress_at > now() - interval '1 minute' FROM jobs WHERE id = :id")
-                .param("id", UUID.fromString(jobId))
-                .query(Boolean.class)
-                .single())
-        .as("the counter update records progress")
-        .isTrue();
+    assertThat(progressedInTheLastMinute()).as("the counter update records progress").isTrue();
 
     JsonNode job = api.body(api.get("/jobs/" + jobId, alice));
     assertThat(job.get("status").asString()).isEqualTo("GENERATING");
@@ -215,7 +263,7 @@ class StaleJobIT {
   @Test
   void aLateLessonResultDoesNotReopenAnExpiredJob() throws IOException {
     generating();
-    age(props.maxAge().plusMinutes(1));
+    stalled(props.maxAge().plusMinutes(1));
     assertThat(api.body(api.get("/jobs/" + jobId, alice)).get("status").asString())
         .isEqualTo("FAILED");
 

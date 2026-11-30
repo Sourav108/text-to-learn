@@ -13,11 +13,14 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * Bounds stuck jobs until the Milestone 3 sweeper. If a lesson result is lost, nothing would ever
  * finish its job; instead, a non-terminal job that has made no progress for {@code
- * ttl.jobs.max-age} (default 1h) is resolved as FAILED when it is read. Progress is its most recent
- * lesson result ({@code last_progress_at}), or its creation before the first result, so a job that
- * is slowly but steadily getting results is never timed out. The reads are {@code GET /jobs/{id}},
- * {@code GET /jobs/{id}/events}, {@code GET /courses/{id}}, and a {@code POST /courses} that would
- * join it. Its course becomes FAILED too, so the next request for the topic retries it.
+ * ttl.jobs.max-age} (default 1h) is resolved as FAILED when it is read. The clock ({@code
+ * last_progress_at}) starts at pickup, when the relay publishes {@code course.requested} (QUEUED →
+ * OUTLINING), and restarts when the outline arrives (→ GENERATING) and at every lesson result, so
+ * time before pickup does not count, and a job that is slowly but steadily getting results is not
+ * timed out. A job still QUEUED is measured from its creation. The reads are {@code GET
+ * /jobs/{id}}, {@code GET /jobs/{id}/events}, {@code GET /courses/{id}}, and a {@code POST
+ * /courses} that would join it. Its course becomes FAILED too, so the next request for the topic
+ * retries it.
  *
  * <p>There is no scheduler: a job nobody reads stays as it is. The transition is one conditional
  * UPDATE, so it is safe against a concurrent finish; a late lesson result for the failed job is

@@ -47,8 +47,8 @@ public class JobRepository {
   }
 
   /**
-   * QUEUED → OUTLINING for jobs whose {@code course.requested} the relay just published. Jobs that
-   * have already moved on are left alone.
+   * QUEUED → OUTLINING for jobs whose {@code course.requested} the relay just published, starting
+   * the stuck-job clock ({@code last_progress_at}). Jobs that have already moved on are left alone.
    *
    * @return the jobs that changed
    */
@@ -58,7 +58,8 @@ public class JobRepository {
     }
     return jdbc.sql(
             """
-            UPDATE jobs SET status = 'OUTLINING', started_at = COALESCE(started_at, now())
+            UPDATE jobs SET status = 'OUTLINING', started_at = COALESCE(started_at, now()),
+                            last_progress_at = now()
             WHERE id IN (:ids) AND status = 'QUEUED'
             RETURNING id
             """)
@@ -69,8 +70,9 @@ public class JobRepository {
 
   /**
    * QUEUED or OUTLINING → GENERATING when the outline of this course's job arrives, with the number
-   * of lessons it fans out. QUEUED is accepted because the outline can arrive before the relay's
-   * transaction marking OUTLINING commits.
+   * of lessons it fans out, restarting the stuck-job clock ({@code last_progress_at}). QUEUED is
+   * accepted because the outline can arrive before the relay's transaction marking OUTLINING
+   * commits.
    *
    * @return false for a duplicate or stale event (job already past outlining, or not this course's)
    */
@@ -78,7 +80,8 @@ public class JobRepository {
     return jdbc.sql(
                 """
                 UPDATE jobs SET status = 'GENERATING', total_lessons = :total,
-                                started_at = COALESCE(started_at, now())
+                                started_at = COALESCE(started_at, now()),
+                                last_progress_at = now()
                 WHERE id = :id AND course_id = :course AND kind = 'COURSE'
                   AND status IN ('QUEUED', 'OUTLINING')
                 """)
@@ -109,8 +112,9 @@ public class JobRepository {
   }
 
   /**
-   * QUEUED, OUTLINING or GENERATING → FAILED if the job has made no progress for {@code maxAge}: no
-   * lesson result for that long, or, before the first result, created that long ago.
+   * QUEUED, OUTLINING or GENERATING → FAILED if the job has made no progress for {@code maxAge}:
+   * nothing since pickup (QUEUED → OUTLINING), the outline (→ GENERATING) or the last lesson result
+   * for that long, or, for a job still QUEUED, created that long ago.
    *
    * @return the job's course if this call failed it
    */
