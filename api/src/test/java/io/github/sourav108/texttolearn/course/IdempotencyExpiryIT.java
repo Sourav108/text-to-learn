@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.sourav108.texttolearn.support.Api;
 import io.github.sourav108.texttolearn.support.IntegrationTest;
+import io.github.sourav108.texttolearn.support.TestJobs;
 import io.github.sourav108.texttolearn.support.TestJwts;
 import java.net.http.HttpResponse;
 import java.time.Duration;
@@ -46,9 +47,11 @@ class IdempotencyExpiryIT {
   @Test
   void aKeyIsLiveJustBeforeTheTtl() {
     String key = UUID.randomUUID().toString();
+    TestJobs.finishRunning(jdbc, sub);
     api.postCourse(token, key, "Topic " + UUID.randomUUID());
     age(key, Duration.ofHours(23).plusMinutes(59));
 
+    TestJobs.finishRunning(jdbc, sub);
     assertThat(api.postCourse(token, key, "Another " + UUID.randomUUID()).statusCode())
         .isEqualTo(422);
   }
@@ -56,9 +59,11 @@ class IdempotencyExpiryIT {
   @Test
   void anExpiredKeyCanBeReusedForANewRequest() {
     String key = UUID.randomUUID().toString();
+    TestJobs.finishRunning(jdbc, sub);
     JsonNode first = api.body(api.postCourse(token, key, "Topic " + UUID.randomUUID()));
     age(key, Duration.ofHours(25));
 
+    TestJobs.finishRunning(jdbc, sub);
     HttpResponse<String> reuse = api.postCourse(token, key, "Different " + UUID.randomUUID());
 
     assertThat(reuse.statusCode()).isEqualTo(202);
@@ -66,6 +71,7 @@ class IdempotencyExpiryIT {
     assertThat(second.get("courseId")).isNotEqualTo(first.get("courseId"));
     // The row now belongs to the new request and is fresh again.
     assertThat(rowCount(key)).isEqualTo(1);
+    TestJobs.finishRunning(jdbc, sub);
     assertThat(api.postCourse(token, key, "Yet another " + UUID.randomUUID()).statusCode())
         .isEqualTo(422);
   }
@@ -74,7 +80,9 @@ class IdempotencyExpiryIT {
   void cleanupDeletesOnlyExpiredKeys() {
     String expired = UUID.randomUUID().toString();
     String live = UUID.randomUUID().toString();
+    TestJobs.finishRunning(jdbc, sub);
     api.postCourse(token, expired, "Topic " + UUID.randomUUID());
+    TestJobs.finishRunning(jdbc, sub);
     api.postCourse(token, live, "Topic " + UUID.randomUUID());
     age(expired, Duration.ofHours(25));
 

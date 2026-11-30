@@ -77,6 +77,10 @@ course_id=$(jq -er .courseId "$OUT/body")
 [[ "$(jq -r .deduplicated "$OUT/body")" == false ]] || fail "new topic was deduplicated"
 echo "job=$job_id course=$course_id"
 
+step "one active generation per user: a second new topic while the first runs is 409 with the running job"
+expect 409 POST /courses "$alice" "$(jq -cn --arg t "Second topic $run_id" '{topic: $t}')" "e2e-second-$run_id"
+jq -e --arg j "$job_id" '.jobId == $j' "$OUT/body" >/dev/null || fail "409 body: $(cat "$OUT/body")"
+
 step "GET /jobs/{id}/events: follow the stream until the job finishes"
 sse follow "$job_id" "$alice" 180
 echo "stream ended after $(( $(date +%s) - start ))s with $(wc -l < "$OUT/follow.jsonl" | tr -d ' ') events:"

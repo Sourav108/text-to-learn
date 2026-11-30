@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.sourav108.texttolearn.support.Api;
 import io.github.sourav108.texttolearn.support.IntegrationTest;
+import io.github.sourav108.texttolearn.support.TestJobs;
 import io.github.sourav108.texttolearn.support.TestJwts;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.net.http.HttpResponse;
@@ -102,12 +103,17 @@ class RateLimitIT {
     String existing = "Quota existing " + UUID.randomUUID();
     assertThat(api.postCourse(user(), key(), existing).statusCode()).isEqualTo(202);
 
-    String carol = user();
+    String carolSub = "auth0|rl-" + UUID.randomUUID();
+    String carol = TestJwts.valid(carolSub);
     String over = "Quota third " + UUID.randomUUID();
+    // Each generation finishes before the next, so only the quota (not the one-active rule)
+    // applies.
     assertThat(api.postCourse(carol, key(), "Quota one " + UUID.randomUUID()).statusCode())
         .isEqualTo(202);
+    TestJobs.finishRunning(jdbc, carolSub);
     assertThat(api.postCourse(carol, key(), "Quota two " + UUID.randomUUID()).statusCode())
         .isEqualTo(202);
+    TestJobs.finishRunning(jdbc, carolSub);
     assertTooManyRequests(api.postCourse(carol, key(), over), 86_400, "Daily limit of 2");
     // Refused, so its course was never created (the deciding transaction rolled back).
     assertThat(

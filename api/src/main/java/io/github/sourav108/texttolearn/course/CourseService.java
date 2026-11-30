@@ -16,6 +16,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
@@ -29,6 +30,10 @@ import tools.jackson.databind.node.ObjectNode;
  * or retry a FAILED one. It also records the Idempotency-Key with the response, and for a new job
  * writes a {@code course.requested} outbox row; the relay publishes it after commit. Generation
  * then runs in the workers, and the client follows the job ({@code GET /jobs/{id}/events}).
+ *
+ * <p>A user may have one generation running at a time: a request that would start another (a new
+ * course or a FAILED retry) while a job they requested is still QUEUED, OUTLINING or GENERATING is
+ * refused with 409 and that job's {@code jobId}. Joining an existing course is never refused.
  *
  * <p>Two guards answer 429 with {@code Retry-After}: the per-user token bucket (Redis, every
  * request that is not an idempotent replay; fails open) and the daily generation quota (Postgres,
@@ -133,7 +138,7 @@ public class CourseService {
     CourseRequestResult result;
 
     if (courses.insertIfAbsent(courseId, topic, pv, userId)) {
-      checkDailyQuota(userId);
+      checkGenerationAllowed(userId);
       result = startNewJob(userId, courseId, topic);
       requests.record(userId, courseId, result.jobId(), CourseRequestRepository.Outcome.GENERATED);
     } else {
@@ -145,7 +150,7 @@ public class CourseService {
         status = "FAILED";
       }
       if ("FAILED".equals(status) && courses.resetFailed(existing.id())) {
-        checkDailyQuota(userId);
+        checkGenerationAllowed(userId);
         result = startNewJob(userId, existing.id(), topic);
         requests.record(
             userId, existing.id(), result.jobId(), CourseRequestRepository.Outcome.RETRIED);
@@ -166,11 +171,26 @@ public class CourseService {
   }
 
   /**
-   * Refuses a new generation past the user's daily quota (UTC day). Throwing rolls back the whole
-   * decision, including a course row this transaction just inserted.
+   * Runs before this request starts a generation, under a per-user lock (so concurrent requests by
+   * one user are decided one at a time). Throwing rolls back the whole decision, including a course
+   * row this transaction just inserted.
+   *
+   * <ul>
+   *   <li>409 if the user already has a running job: one active generation per user. A job past the
+   *       stuck-job max age is failed here (as on any read) and no longer counts.
+   *   <li>429 past the daily generation quota (UTC day).
+   * </ul>
    */
-  private void checkDailyQuota(UUID userId) {
+  private void checkGenerationAllowed(UUID userId) {
     requests.lockUser(userId);
+    for (JobRepository.ActiveJob active : jobs.activeJobsOf(userId)) {
+      if (!staleJobs.resolve(active.jobId())) {
+        throw ApiException.conflict(
+            "You already have a course generating; wait for it to finish (follow jobId) before"
+                + " starting another. Joining an existing course is still allowed.",
+            Map.of("jobId", active.jobId(), "courseId", active.courseId()));
+      }
+    }
     Instant now = clock.instant();
     Instant dayStart =
         LocalDate.ofInstant(now, ZoneOffset.UTC).atStartOfDay().toInstant(ZoneOffset.UTC);
