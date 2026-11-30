@@ -3,9 +3,11 @@
 // the record's offset. A crash at any point means redelivery, never loss.
 //
 // It handles course.requested -> course.outlined and lesson.requested ->
-// lesson.completed. A generation failure is not an error here: it is
+// lesson.completed. Retries and repair happen inside the generator (see
+// package generate). A task that still fails is not an error here: it is
 // published as a FAILED result (with the usage so far), so the API can finish
-// the job. Retries and repair arrive in Milestone 3.
+// the job, and the task record is copied to <topic>.dlq with the failure
+// class, the attempts made and when the first one failed, for replay.
 //
 // Records are processed in order within a partition, and up to Concurrency
 // partitions at once. With a real provider Concurrency is 1 (see config):
@@ -54,6 +56,11 @@ type Generator interface {
 	Lesson(ctx context.Context, req llm.LessonRequest) (json.RawMessage, generate.Usage, error)
 }
 
+// DLQMetrics counts records published to dead-letter topics.
+type DLQMetrics interface {
+	DeadLettered(topic, class string)
+}
+
 // Config configures a Consumer.
 type Config struct {
 	Brokers []string
@@ -65,6 +72,8 @@ type Config struct {
 	// Provider and WorkerVersion are reported in DLQ headers.
 	Provider      string
 	WorkerVersion string
+	// Metrics counts dead-lettered records (optional).
+	Metrics DLQMetrics
 	// ExtraOpts are added to the client options (tests).
 	ExtraOpts []kgo.Opt
 }
@@ -202,6 +211,13 @@ func (c *Consumer) handleAndCommit(ctx context.Context, r *kgo.Record) error {
 	if err := c.client.ProduceSync(ctx, out...).FirstErr(); err != nil {
 		return fmt.Errorf("publishing result of %s/%d@%d: %w", r.Topic, r.Partition, r.Offset, err)
 	}
+	if c.cfg.Metrics != nil {
+		for _, o := range out {
+			if strings.HasSuffix(o.Topic, events.DLQ("")) {
+				c.cfg.Metrics.DeadLettered(o.Topic, header(o, "error_class"))
+			}
+		}
+	}
 	c.commitMu.Lock()
 	err := c.client.CommitRecords(ctx, r)
 	c.commitMu.Unlock()
@@ -239,17 +255,18 @@ func (c *Consumer) handle(ctx context.Context, r *kgo.Record) []*kgo.Record {
 
 	switch r.Topic {
 	case events.TopicCourseRequested:
-		return []*kgo.Record{c.courseRequested(ctx, r, env)}
+		return c.courseRequested(ctx, r, env)
 	case events.TopicLessonRequested:
-		return []*kgo.Record{c.lessonRequested(ctx, r, env)}
+		return c.lessonRequested(ctx, r, env)
 	default:
 		return []*kgo.Record{c.dlq(r, ClassInvalidEvent, "worker does not handle topic "+r.Topic)}
 	}
 }
 
 // courseRequested generates the outline and returns the course.outlined
-// record (OK, or FAILED with the error and the usage so far).
-func (c *Consumer) courseRequested(ctx context.Context, r *kgo.Record, env events.Envelope) *kgo.Record {
+// record (OK, or FAILED with the error and the usage so far, plus the task on
+// the DLQ).
+func (c *Consumer) courseRequested(ctx context.Context, r *kgo.Record, env events.Envelope) []*kgo.Record {
 	var p events.CourseRequested
 	_ = json.Unmarshal(env.Payload, &p) // the contract check passed
 	req := generate.Request{
@@ -258,6 +275,7 @@ func (c *Consumer) courseRequested(ctx context.Context, r *kgo.Record, env event
 			Modules:          llm.Range(p.Constraints.Modules),
 			LessonsPerModule: llm.Range(p.Constraints.LessonsPerModule),
 		},
+		Delivery: env.Attempt,
 	}
 
 	tctx, cancel := context.WithTimeout(ctx, c.cfg.TaskTimeout)
@@ -268,11 +286,13 @@ func (c *Consumer) courseRequested(ctx context.Context, r *kgo.Record, env event
 		usage.Calls = []llm.Call{}
 	}
 	payload := events.CourseOutlined{Status: "OK", Outline: outline, Usage: usage}
+	var dead *kgo.Record
 	if err != nil {
-		e := failure(err)
+		e, f := failure(err)
 		payload = events.CourseOutlined{Status: "FAILED", Usage: usage, Error: e}
+		dead = c.dlqFailure(r, f)
 		c.log.Warn("outline failed", "jobId", env.JobID, "courseId", env.CourseID, "topicNorm", p.TopicNorm,
-			"class", e.Class, "error", e.Message, "calls", len(usage.Calls), "elapsed", time.Since(start))
+			"class", e.Class, "error", e.Message, "attempts", f.Attempts, "calls", len(usage.Calls), "elapsed", time.Since(start))
 	} else {
 		c.log.Info("outline generated", "jobId", env.JobID, "courseId", env.CourseID, "topicNorm", p.TopicNorm,
 			"calls", len(usage.Calls), "elapsed", time.Since(start))
@@ -287,25 +307,27 @@ func (c *Consumer) courseRequested(ctx context.Context, r *kgo.Record, env event
 		})
 		if err != nil {
 			// Unreachable unless the contract changed under us; dead-letter the task.
-			return c.dlq(r, ClassInvalidEvent, "cannot build a valid course.outlined: "+err.Error())
+			return []*kgo.Record{c.dlq(r, ClassInvalidEvent, "cannot build a valid course.outlined: "+err.Error())}
 		}
 	}
-	return &kgo.Record{
+	return withDLQ(&kgo.Record{
 		Topic: events.TopicCourseOutlined, Key: []byte(env.CourseID), Value: value,
 		Headers: passThrough(r, "traceparent"),
-	}
+	}, dead)
 }
 
 // lessonRequested generates one lesson and returns the lesson.completed
 // record (SUCCEEDED with the content, or FAILED with the error and the usage
-// so far), keyed by course id so one course's results stay in order.
-func (c *Consumer) lessonRequested(ctx context.Context, r *kgo.Record, env events.Envelope) *kgo.Record {
+// so far, plus the task on the DLQ), keyed by course id so one course's
+// results stay in order.
+func (c *Consumer) lessonRequested(ctx context.Context, r *kgo.Record, env events.Envelope) []*kgo.Record {
 	var p events.LessonRequested
 	_ = json.Unmarshal(env.Payload, &p) // the contract check passed
 	req := llm.LessonRequest{
 		LessonID: p.LessonID, Revision: p.Revision, PromptVersion: p.PromptVersion,
 		CourseTitle: p.CourseTitle, ModuleTitle: p.ModuleTitle, ModuleObjectives: p.ModuleObjectives,
 		LessonTitle: p.LessonTitle, SiblingLessonTitles: p.SiblingLessonTitles,
+		Attempt: llm.Attempt{Delivery: env.Attempt},
 	}
 
 	tctx, cancel := context.WithTimeout(ctx, c.cfg.TaskTimeout)
@@ -319,11 +341,13 @@ func (c *Consumer) lessonRequested(ctx context.Context, r *kgo.Record, env event
 		LessonID: p.LessonID, Revision: p.Revision, Status: "SUCCEEDED", Content: content,
 		ContentSchemaVersion: events.ContentSchemaVersion, Usage: usage,
 	}
+	var dead *kgo.Record
 	if err != nil {
-		e := failure(err)
+		e, f := failure(err)
 		payload.Status, payload.Content, payload.Error = "FAILED", nil, e
+		dead = c.dlqFailure(r, f)
 		c.log.Warn("lesson failed", "jobId", env.JobID, "courseId", env.CourseID, "lessonId", p.LessonID,
-			"class", e.Class, "error", e.Message, "calls", len(usage.Calls), "elapsed", time.Since(start))
+			"class", e.Class, "error", e.Message, "attempts", f.Attempts, "calls", len(usage.Calls), "elapsed", time.Since(start))
 	} else {
 		c.log.Info("lesson generated", "jobId", env.JobID, "courseId", env.CourseID, "lessonId", p.LessonID,
 			"calls", len(usage.Calls), "elapsed", time.Since(start))
@@ -337,22 +361,32 @@ func (c *Consumer) lessonRequested(ctx context.Context, r *kgo.Record, env event
 		value, err = c.event(events.TopicLessonCompleted, env, payload)
 		if err != nil {
 			// Unreachable unless the contract changed under us; dead-letter the task.
-			return c.dlq(r, ClassInvalidEvent, "cannot build a valid lesson.completed: "+err.Error())
+			return []*kgo.Record{c.dlq(r, ClassInvalidEvent, "cannot build a valid lesson.completed: "+err.Error())}
 		}
 	}
-	return &kgo.Record{
+	return withDLQ(&kgo.Record{
 		Topic: events.TopicLessonCompleted, Key: []byte(env.CourseID), Value: value,
 		Headers: passThrough(r, "traceparent"),
-	}
+	}, dead)
 }
 
-// failure turns a generation error into an event error object.
-func failure(err error) *events.Error {
+// withDLQ is the records to publish for a task: its result, then its DLQ
+// copy if it failed.
+func withDLQ(result, dead *kgo.Record) []*kgo.Record {
+	if dead == nil {
+		return []*kgo.Record{result}
+	}
+	return []*kgo.Record{result, dead}
+}
+
+// failure turns a generation error into an event error object, and returns
+// the *generate.Failure it came from.
+func failure(err error) (*events.Error, *generate.Failure) {
 	var f *generate.Failure
 	if !errors.As(err, &f) {
-		f = &generate.Failure{Class: generate.ClassInternal, Msg: err.Error()}
+		f = &generate.Failure{Class: generate.ClassInternal, Msg: err.Error(), Attempts: 1}
 	}
-	return &events.Error{Class: f.Class, Message: truncate(f.Msg, maxErrorMessage)}
+	return &events.Error{Class: f.Class, Message: truncate(f.Msg, maxErrorMessage)}, f
 }
 
 // event builds an envelope and checks it against the event's contract.
@@ -367,16 +401,31 @@ func (c *Consumer) event(eventType string, task events.Envelope, payload any) ([
 	return value, nil
 }
 
-// dlq copies a record to its topic's DLQ with the PLAN.md headers, plus
-// where it came from (for replay).
+// dlq copies a record that could not be processed at all (it was never
+// attempted) to its topic's DLQ.
 func (c *Consumer) dlq(r *kgo.Record, class, message string) *kgo.Record {
+	return c.deadLetter(r, class, message, 1, time.Now())
+}
+
+// dlqFailure copies a task whose generation failed to its topic's DLQ.
+func (c *Consumer) dlqFailure(r *kgo.Record, f *generate.Failure) *kgo.Record {
+	first := f.FirstFailedAt
+	if first.IsZero() {
+		first = time.Now()
+	}
+	return c.deadLetter(r, f.Class, f.Msg, max(f.Attempts, 1), first)
+}
+
+// deadLetter copies a record to its topic's DLQ with the PLAN.md headers,
+// plus where it came from (for replay).
+func (c *Consumer) deadLetter(r *kgo.Record, class, message string, attempts int, firstFailed time.Time) *kgo.Record {
 	c.log.Warn("dead-lettering record", "topic", r.Topic, "partition", r.Partition, "offset", r.Offset,
-		"class", class, "error", message)
+		"class", class, "error", message, "attempts", attempts)
 	h := []kgo.RecordHeader{
 		{Key: "error_class", Value: []byte(class)},
 		{Key: "error_message", Value: []byte(truncate(message, maxErrorMessage))},
-		{Key: "attempts", Value: []byte("1")},
-		{Key: "first_failed_at", Value: []byte(time.Now().UTC().Format(time.RFC3339Nano))},
+		{Key: "attempts", Value: []byte(strconv.Itoa(attempts))},
+		{Key: "first_failed_at", Value: []byte(firstFailed.UTC().Format(time.RFC3339Nano))},
 		{Key: "worker_version", Value: []byte(c.cfg.WorkerVersion)},
 		{Key: "provider", Value: []byte(c.cfg.Provider)},
 		{Key: "source_topic", Value: []byte(r.Topic)},
@@ -385,6 +434,15 @@ func (c *Consumer) dlq(r *kgo.Record, class, message string) *kgo.Record {
 	}
 	h = append(h, passThrough(r, "traceparent")...)
 	return &kgo.Record{Topic: events.DLQ(r.Topic), Key: r.Key, Value: r.Value, Headers: h}
+}
+
+func header(r *kgo.Record, key string) string {
+	for _, h := range r.Headers {
+		if h.Key == key {
+			return string(h.Value)
+		}
+	}
+	return ""
 }
 
 func passThrough(r *kgo.Record, keys ...string) []kgo.RecordHeader {

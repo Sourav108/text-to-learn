@@ -52,6 +52,18 @@ type OutlineRequest struct {
 	TopicNorm     string
 	PromptVersion int
 	Constraints   Constraints
+	// Attempt identifies this try; see LessonRequest.
+	Attempt Attempt
+}
+
+// Attempt identifies one try at a task. Delivery is the event envelope's
+// attempt (raised by the API when it re-enqueues a task), Try the worker's
+// in-process retry (1-based). Adapters may use it: the fake adapter derives
+// its randomness from it, so a retry can succeed where the first try failed
+// while a redelivered record (same Delivery, same Try) gives the same result.
+type Attempt struct {
+	Delivery int
+	Try      int
 }
 
 // LessonRequest asks for one lesson's content (the lesson.requested payload).
@@ -67,6 +79,7 @@ type LessonRequest struct {
 	ModuleObjectives    []string
 	LessonTitle         string
 	SiblingLessonTitles []string
+	Attempt             Attempt
 }
 
 // RepairRequest asks the model to fix output that failed validation.
@@ -77,8 +90,11 @@ type RepairRequest struct {
 	Original []byte
 	// Problems are the validator's messages.
 	Problems []string
-	// Key identifies the original request (for deterministic adapters).
-	Key string
+	// Outline or Lesson is the original request (exactly one is set), so the
+	// model sees what was asked: output that is not even valid JSON may have
+	// lost the parts that say it (such as the required lesson title).
+	Outline *OutlineRequest
+	Lesson  *LessonRequest
 }
 
 // Call describes one model call for usage accounting.

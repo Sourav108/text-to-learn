@@ -51,12 +51,54 @@ func TestOutputIsValidAgainstTheContracts(t *testing.T) {
 			}
 		}
 	}
-	rep, err := p.Repair(context.Background(), llm.RepairRequest{Contract: contracts.LessonContent, Original: []byte(`{"title":"T"`), Key: "k"})
+	lr := lessonReq(0, 0)
+	rep, err := p.Repair(context.Background(), llm.RepairRequest{Contract: contracts.LessonContent, Original: []byte(`{"title":"T"`), Lesson: &lr})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := set.Validate(contracts.LessonContent, rep.Raw); err != nil {
 		t.Fatalf("repair: %v", err)
+	}
+	if !bytes.Contains(rep.Raw, []byte(`"title":"Lesson title"`)) {
+		t.Errorf("repair must keep the requested title, got %s", rep.Raw)
+	}
+	if rep.Call.Purpose != llm.PurposeRepair {
+		t.Errorf("purpose = %s", rep.Call.Purpose)
+	}
+	or := outlineReq
+	rep, err = p.Repair(context.Background(), llm.RepairRequest{Contract: contracts.CourseOutline, Original: []byte(`{`), Outline: &or})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := set.Validate(contracts.CourseOutline, rep.Raw); err != nil {
+		t.Fatalf("outline repair: %v", err)
+	}
+	if _, err := p.Repair(context.Background(), llm.RepairRequest{Contract: contracts.LessonContent}); err == nil {
+		t.Error("repair without the original request must fail")
+	}
+}
+
+// Each try rolls its own dice: with a 50% failure rate, some lesson fails
+// on its first try and succeeds on a later one, while the same try always
+// gives the same outcome (a redelivered record repeats its result).
+func TestEachAttemptRollsSeparatelyButIsReproducible(t *testing.T) {
+	p := New(Config{Seed: 3, FailureRate: 0.5})
+	ctx := context.Background()
+	recovered := false
+	for i := range 20 {
+		req := lessonReq(i, 0)
+		_, first := p.GenerateLesson(ctx, req)
+		_, again := p.GenerateLesson(ctx, req)
+		if (first == nil) != (again == nil) {
+			t.Fatalf("lesson %d: same attempt gave different outcomes", i)
+		}
+		req.Attempt = llm.Attempt{Delivery: 0, Try: 2}
+		if _, second := p.GenerateLesson(ctx, req); first != nil && second == nil {
+			recovered = true
+		}
+	}
+	if !recovered {
+		t.Error("no lesson succeeded on its second try after failing its first")
 	}
 }
 

@@ -52,19 +52,33 @@ Rules:
 		req.LessonTitle, req.LessonTitle, req.PromptVersion)
 }
 
-// Repair asks the model to fix output that failed validation.
+// Repair asks the model to fix output that failed validation. It repeats the
+// original instructions: output that is not valid JSON may have lost the
+// parts that show what was asked.
 func Repair(req llm.RepairRequest) string {
-	return fmt.Sprintf(`The JSON below failed validation against its schema.
+	original := "(not available)"
+	switch {
+	case req.Lesson != nil:
+		original = Lesson(*req.Lesson)
+	case req.Outline != nil:
+		original = Outline(*req.Outline)
+	}
+	return fmt.Sprintf(`The JSON below was written for the instructions between the <instructions>
+tags, and failed validation.
 
 Problems:
 %s
 
-Return a corrected version that fixes every problem and keeps all valid content.
-Respond with JSON only, matching the provided schema.
+Return a corrected version that fixes every problem, follows the instructions and
+keeps all valid content. Respond with JSON only, matching the provided schema.
+
+<instructions>
+%s
+</instructions>
 
 <json>
 %s
-</json>`, "- "+strings.Join(req.Problems, "\n- "), req.Original)
+</json>`, "- "+strings.Join(req.Problems, "\n- "), original, req.Original)
 }
 
 func list(items []string) string {

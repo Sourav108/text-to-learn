@@ -18,6 +18,20 @@ func TestDefaultsRunTheFakeProvider(t *testing.T) {
 	if c.Provider != ProviderFake || c.Port != "8081" || c.GenerateTimeout != 120*time.Second {
 		t.Fatalf("%+v", c)
 	}
+	// PLAN.md: at most 3 attempts with 2s/4s/8s backoff.
+	if c.MaxAttempts != 3 || c.RetryBaseDelay != 2*time.Second || c.RetryMaxDelay != 8*time.Second {
+		t.Fatalf("retry defaults %d %v %v", c.MaxAttempts, c.RetryBaseDelay, c.RetryMaxDelay)
+	}
+}
+
+func TestReadsRetrySettings(t *testing.T) {
+	c, err := Load(env(map[string]string{"MAX_ATTEMPTS": "5", "RETRY_BASE_DELAY": "100ms", "RETRY_MAX_DELAY": "1s"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MaxAttempts != 5 || c.RetryBaseDelay != 100*time.Millisecond || c.RetryMaxDelay != time.Second {
+		t.Fatalf("%+v", c)
+	}
 }
 
 func TestReadsFakeTuning(t *testing.T) {
@@ -63,6 +77,9 @@ func TestRejectsInvalidSettings(t *testing.T) {
 		"negative seed":        {"FAKE_SEED": "-1"},
 		"no brokers":           {"KAFKA_BROKERS": " , "},
 		"zero consumers":       {"CONSUMER_CONCURRENCY": "0"},
+		"zero attempts":        {"MAX_ATTEMPTS": "0"},
+		"too many attempts":    {"MAX_ATTEMPTS": "11"},
+		"max below base delay": {"RETRY_BASE_DELAY": "10s", "RETRY_MAX_DELAY": "1s"},
 		// Real providers process one record at a time until the rate limiter (M3).
 		"parallel gemini": {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "k", "CONSUMER_CONCURRENCY": "4"},
 	}

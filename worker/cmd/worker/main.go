@@ -2,9 +2,11 @@
 //
 // It is a Kafka consumer group member (see internal/consumer): it consumes
 // course.requested and lesson.requested, generates the outline or the lesson
-// with the configured LLM provider (fake or Gemini), and publishes
-// course.outlined or lesson.completed. Over HTTP it serves only /healthz and
-// /readyz (ready once it has joined its consumer group).
+// with the configured LLM provider (fake or Gemini), retrying and repairing
+// as configured, and publishes course.outlined or lesson.completed (and, for
+// a task that still failed, a copy on its DLQ). Over HTTP it serves only
+// /healthz, /readyz (ready once it has joined its consumer group) and
+// /metrics.
 package main
 
 import (
@@ -28,6 +30,7 @@ import (
 	"github.com/Sourav108/text-to-learn/worker/internal/llm"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm/fake"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm/gemini"
+	"github.com/Sourav108/text-to-learn/worker/internal/metrics"
 )
 
 const (
@@ -115,18 +118,22 @@ func build(cfg config.Config, logger *slog.Logger) (*app, error) {
 			FailureRate: cfg.FakeFailureRate, InvalidJSONRate: cfg.FakeInvalidJSONRate,
 		})
 	}
-	gen := generate.New(provider, set)
+	m := metrics.New()
+	retry := generate.RetryPolicy{MaxAttempts: cfg.MaxAttempts, BaseDelay: cfg.RetryBaseDelay, MaxDelay: cfg.RetryMaxDelay}
+	gen := generate.New(provider, set, generate.WithRetry(retry), generate.WithMetrics(m))
 	c, err := consumer.New(consumer.Config{
 		Brokers: cfg.KafkaBrokers, Group: cfg.KafkaGroup, Concurrency: cfg.ConsumerConcurrency,
 		TaskTimeout: cfg.GenerateTimeout, Provider: provider.Name(), WorkerVersion: cfg.WorkerVersion,
+		Metrics: m,
 	}, set, gen, logger)
 	if err != nil {
 		return nil, err
 	}
 	logger.Info("worker configured", "provider", provider.Name(), "contracts", cfg.ContractsDir,
 		"brokers", cfg.KafkaBrokers, "group", cfg.KafkaGroup, "consumerConcurrency", cfg.ConsumerConcurrency,
-		"generateTimeout", cfg.GenerateTimeout)
-	return &app{handler: httpapi.New(c.Ready), consumer: c}, nil
+		"generateTimeout", cfg.GenerateTimeout, "maxAttempts", retry.MaxAttempts,
+		"retryBaseDelay", retry.BaseDelay, "retryMaxDelay", retry.MaxDelay)
+	return &app{handler: httpapi.New(c.Ready, m.Handler()), consumer: c}, nil
 }
 
 // run serves HTTP on ln and runs the consumer until ctx is cancelled (or the
