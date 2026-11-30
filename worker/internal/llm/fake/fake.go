@@ -7,6 +7,7 @@ package fake
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math/rand/v2"
@@ -32,6 +33,8 @@ type Config struct {
 	// Model is recorded in usage (default "fake-1"); a second fake in a
 	// failover chain is "fake-2", so usage shows which one served.
 	Model string
+	// Limiter, if set, paces calls like a real provider's (FAKE_RPM).
+	Limiter llm.Limiter
 }
 
 // Provider implements llm.Provider without any network.
@@ -97,6 +100,15 @@ func (p *Provider) Repair(ctx context.Context, req llm.RepairRequest) (llm.Resul
 }
 
 func (p *Provider) call(ctx context.Context, purpose llm.Purpose, key, promptText string, build func(*rand.Rand) any) (llm.Result, error) {
+	if p.cfg.Limiter != nil {
+		if err := p.cfg.Limiter.Wait(ctx, Name, p.cfg.Model); err != nil {
+			var busy *llm.Busy
+			if errors.As(err, &busy) {
+				return llm.Result{}, llm.Throttled(purpose, busy)
+			}
+			return llm.Result{}, err
+		}
+	}
 	r := p.rng(key)
 	delay := p.cfg.Latency
 	if p.cfg.Jitter > 0 {

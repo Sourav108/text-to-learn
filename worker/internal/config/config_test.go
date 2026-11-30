@@ -70,6 +70,20 @@ func TestReadsAFailoverChainWithPerFakeRates(t *testing.T) {
 	}
 }
 
+func TestTheRateLimiterLiftsTheOneRecordAtATimeRule(t *testing.T) {
+	c, err := Load(env(map[string]string{"LLM_PROVIDERS": "gemini,groq", "GEMINI_API_KEY": "g", "GROQ_API_KEY": "q", "REDIS_ADDR": "redis:6379"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ConsumerConcurrency != DefaultRealConsumerConcurrency || c.GeminiRPM != 15 || c.GroqRPM != 30 || c.FakeRPM != 0 {
+		t.Fatalf("%+v", c)
+	}
+	c, err = Load(env(map[string]string{"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "g", "REDIS_ADDR": "r:6379", "CONSUMER_CONCURRENCY": "12", "GEMINI_RPM": "10"}))
+	if err != nil || c.ConsumerConcurrency != 12 || c.GeminiRPM != 10 {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
+
 func TestGeminiThenGroqIsTheRealChain(t *testing.T) {
 	c, err := Load(env(map[string]string{"LLM_PROVIDERS": "gemini,groq", "GEMINI_API_KEY": "g", "GROQ_API_KEY": "q"}))
 	if err != nil {
@@ -124,6 +138,8 @@ func TestRejectsInvalidSettings(t *testing.T) {
 		"unknown in chain":            {"LLM_PROVIDERS": "gemini,openai", "GEMINI_API_KEY": "k"},
 		"one rate of two above one":   {"FAKE_FAILURE_RATE": "0.1,1.5"},
 		"zero breaker failures":       {"BREAKER_FAILURES": "0"},
+		"negative rpm":                {"GEMINI_RPM": "-1"},
+		"too much with the limiter":   {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "k", "REDIS_ADDR": "r:6379", "CONSUMER_CONCURRENCY": "65"},
 		"zero breaker open time":      {"BREAKER_OPEN_FOR": "0s"},
 	}
 	for name, vars := range cases {

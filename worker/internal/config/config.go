@@ -33,6 +33,12 @@ const DefaultGeminiModel = "gemini-flash-lite-latest"
 // at once with the fake provider: one per lesson.requested partition.
 const DefaultFakeConsumerConcurrency = 12
 
+// DefaultRealConsumerConcurrency is the default with a real provider and the
+// rate limiter: calls wait for their slot, so more partitions in flight only
+// lengthen each task's wait (4 at 15 RPM: at most ~16 s), within its
+// GENERATE_TIMEOUT.
+const DefaultRealConsumerConcurrency = 4
+
 // Config is the worker's configuration.
 type Config struct {
 	Port         string
@@ -46,10 +52,18 @@ type Config struct {
 	KafkaBrokers []string
 	KafkaGroup   string
 	// ConsumerConcurrency is how many partitions are processed at once
-	// (records within a partition are always processed in order). Real
-	// providers are limited to 1 until the global rate limiter (Milestone 3):
-	// one record at a time keeps a course under the free-tier RPM.
+	// (records within a partition are always processed in order). With a
+	// real provider and no REDIS_ADDR (no rate limiter) it must be 1: one
+	// record at a time is what keeps a course under the free-tier RPM then.
 	ConsumerConcurrency int
+
+	// RedisAddr enables the global per-provider rate limiter (empty: none).
+	RedisAddr string
+	// GeminiRPM, GroqRPM and FakeRPM are requests per minute per model for
+	// the limiter; 0 means not paced.
+	GeminiRPM int
+	GroqRPM   int
+	FakeRPM   int
 	// WorkerVersion is reported in DLQ headers.
 	WorkerVersion string
 
@@ -120,6 +134,11 @@ func Load(getenv func(string) string) (Config, error) {
 		KafkaGroup:    r.str("KAFKA_GROUP", "ttl-worker"),
 		WorkerVersion: r.str("WORKER_VERSION", "dev"),
 
+		RedisAddr: r.str("REDIS_ADDR", ""),
+		GeminiRPM: r.integer("GEMINI_RPM", 15),
+		GroqRPM:   r.integer("GROQ_RPM", 30),
+		FakeRPM:   r.integer("FAKE_RPM", 0),
+
 		MaxAttempts:    r.integer("MAX_ATTEMPTS", 3),
 		RetryBaseDelay: r.duration("RETRY_BASE_DELAY", 2*time.Second),
 		RetryMaxDelay:  r.duration("RETRY_MAX_DELAY", 8*time.Second),
@@ -167,17 +186,24 @@ func Load(getenv func(string) string) (Config, error) {
 	if len(c.KafkaBrokers) == 0 {
 		r.errs = append(r.errs, errors.New("KAFKA_BROKERS must list at least one broker"))
 	}
-	if !c.RealProvider() {
+	if c.GeminiRPM < 0 || c.GroqRPM < 0 || c.FakeRPM < 0 {
+		r.errs = append(r.errs, errors.New("GEMINI_RPM, GROQ_RPM and FAKE_RPM must be >= 0"))
+	}
+	switch {
+	case !c.RealProvider():
 		c.ConsumerConcurrency = r.integer("CONSUMER_CONCURRENCY", DefaultFakeConsumerConcurrency)
-		if c.ConsumerConcurrency < 1 || c.ConsumerConcurrency > 64 {
-			r.errs = append(r.errs, errors.New("CONSUMER_CONCURRENCY must be between 1 and 64"))
-		}
-	} else {
+	case c.RedisAddr != "":
+		c.ConsumerConcurrency = r.integer("CONSUMER_CONCURRENCY", DefaultRealConsumerConcurrency)
+	default:
 		c.ConsumerConcurrency = r.integer("CONSUMER_CONCURRENCY", 1)
 		if c.ConsumerConcurrency != 1 {
-			r.errs = append(r.errs, fmt.Errorf("CONSUMER_CONCURRENCY must be 1 with a real provider (%s): "+
-				"real providers process one record at a time until the rate limiter lands", strings.Join(c.Providers, ",")))
+			r.errs = append(r.errs, fmt.Errorf("CONSUMER_CONCURRENCY must be 1 with a real provider (%s) "+
+				"and no REDIS_ADDR: without the rate limiter, one record at a time is what stays under the RPM",
+				strings.Join(c.Providers, ",")))
 		}
+	}
+	if c.ConsumerConcurrency < 1 || c.ConsumerConcurrency > 64 {
+		r.errs = append(r.errs, errors.New("CONSUMER_CONCURRENCY must be between 1 and 64"))
 	}
 	seen := map[string]bool{}
 	for _, p := range c.Providers {

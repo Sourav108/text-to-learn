@@ -13,6 +13,7 @@ package metrics
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/Sourav108/text-to-learn/worker/internal/llm/breaker"
 
@@ -33,6 +34,10 @@ type Metrics struct {
 	breakerState *prometheus.GaugeVec
 	transitions  *prometheus.CounterVec
 	cooldowns    *prometheus.CounterVec
+
+	limitWaits    *prometheus.CounterVec
+	limitWaitSecs *prometheus.CounterVec
+	limitFailOpen *prometheus.CounterVec
 }
 
 // New registers the worker's metrics (plus Go runtime and process metrics)
@@ -73,8 +78,21 @@ func New() *Metrics {
 			Help: "Times a model of a multi-model provider was set aside after a 429, by provider, model and reason (rate_limit or quota).",
 		}, []string{"provider", "model", "reason"}),
 	}
+	m.limitWaits = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "ttl_worker_rate_limit_waits_total",
+		Help: "Calls that waited for a slot from the per-provider rate limiter, by provider and model.",
+	}, []string{"provider", "model"})
+	m.limitWaitSecs = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "ttl_worker_rate_limit_wait_seconds_total",
+		Help: "Total time calls waited for a rate limiter slot, by provider and model.",
+	}, []string{"provider", "model"})
+	m.limitFailOpen = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "ttl_worker_rate_limit_fail_open_total",
+		Help: "Calls let through unpaced because the rate limiter's Redis was unavailable, by provider.",
+	}, []string{"provider"})
 	m.registry.MustRegister(m.repairs, m.retries, m.dlq,
 		m.served, m.failovers, m.breakerState, m.transitions, m.cooldowns,
+		m.limitWaits, m.limitWaitSecs, m.limitFailOpen,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
@@ -117,6 +135,15 @@ func (m *Metrics) BreakerTransition(provider string, from, to breaker.State, rea
 func (m *Metrics) ModelCooldown(provider, model, reason string) {
 	m.cooldowns.WithLabelValues(provider, model, reason).Inc()
 }
+
+// Waited implements ratelimit.Metrics.
+func (m *Metrics) Waited(provider, model string, d time.Duration) {
+	m.limitWaits.WithLabelValues(provider, model).Inc()
+	m.limitWaitSecs.WithLabelValues(provider, model).Add(d.Seconds())
+}
+
+// FailedOpen implements ratelimit.Metrics.
+func (m *Metrics) FailedOpen(provider string) { m.limitFailOpen.WithLabelValues(provider).Inc() }
 
 // DeadLettered counts one record published to a DLQ topic.
 func (m *Metrics) DeadLettered(topic, class string) { m.dlq.WithLabelValues(topic, class).Inc() }
