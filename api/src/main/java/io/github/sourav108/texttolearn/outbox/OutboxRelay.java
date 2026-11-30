@@ -2,6 +2,8 @@ package io.github.sourav108.texttolearn.outbox;
 
 import io.github.sourav108.texttolearn.event.Topics;
 import io.github.sourav108.texttolearn.job.JobRepository;
+import io.github.sourav108.texttolearn.sse.JobEvent;
+import io.github.sourav108.texttolearn.sse.JobEventBus;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -28,6 +30,7 @@ public class OutboxRelay {
   private final OutboxRepository outbox;
   private final OutboxPublisher publisher;
   private final JobRepository jobs;
+  private final JobEventBus bus;
   private final TransactionTemplate tx;
   private final int batchSize;
 
@@ -35,11 +38,13 @@ public class OutboxRelay {
       OutboxRepository outbox,
       OutboxPublisher publisher,
       JobRepository jobs,
+      JobEventBus bus,
       TransactionTemplate tx,
       int batchSize) {
     this.outbox = outbox;
     this.publisher = publisher;
     this.jobs = jobs;
+    this.bus = bus;
     this.tx = tx;
     this.batchSize = batchSize;
   }
@@ -61,7 +66,9 @@ public class OutboxRelay {
                   .map(OutboxMessage::jobId)
                   .filter(Objects::nonNull)
                   .toList();
-          jobs.markOutlining(requested);
+          for (UUID jobId : jobs.markOutlining(requested)) {
+            bus.publishAfterCommit(new JobEvent.StatusChanged(jobId));
+          }
           return batch.size();
         });
     return locked == null ? 0 : locked;

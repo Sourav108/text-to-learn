@@ -5,19 +5,12 @@ import io.github.sourav108.texttolearn.common.Hashing;
 import io.github.sourav108.texttolearn.common.UuidV7;
 import io.github.sourav108.texttolearn.event.EventFactory;
 import io.github.sourav108.texttolearn.event.Topics;
-import io.github.sourav108.texttolearn.generation.CourseGenerator;
-import io.github.sourav108.texttolearn.generation.GeneratedCourse;
-import io.github.sourav108.texttolearn.generation.GenerationException;
 import io.github.sourav108.texttolearn.generation.GenerationProperties;
-import io.github.sourav108.texttolearn.generation.GenerationRequest;
 import io.github.sourav108.texttolearn.job.JobRepository;
+import io.github.sourav108.texttolearn.job.StaleJobGuard;
 import io.github.sourav108.texttolearn.outbox.OutboxRepository;
-import io.github.sourav108.texttolearn.pipeline.PipelineProperties;
 import java.util.Optional;
 import java.util.UUID;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.node.ObjectNode;
@@ -26,30 +19,22 @@ import tools.jackson.databind.node.ObjectNode;
  * Handles {@code POST /courses}.
  *
  * <p>One short transaction decides the outcome: create the course and job, join an existing course,
- * or retry a FAILED one. It also records the Idempotency-Key with the response.
- *
- * <ul>
- *   <li>Async mode ({@code ttl.pipeline.mode=async}): the same transaction writes a {@code
- *       course.requested} outbox row for a new job; the relay publishes it after commit.
- *   <li>Sync mode (Milestone 1, removed in Milestone 2 part B): generation runs after commit,
- *       inside the request, outside any transaction because LLM calls are slow.
- * </ul>
+ * or retry a FAILED one. It also records the Idempotency-Key with the response, and for a new job
+ * writes a {@code course.requested} outbox row; the relay publishes it after commit. Generation
+ * then runs in the workers, and the client follows the job ({@code GET /jobs/{id}/events}).
  */
 @Service
 public class CourseService {
-
-  private static final Logger log = LoggerFactory.getLogger(CourseService.class);
 
   private final CourseRepository courses;
   private final EnrollmentRepository enrollments;
   private final IdempotencyRepository idempotency;
   private final JobRepository jobs;
+  private final StaleJobGuard staleJobs;
   private final OutboxRepository outbox;
   private final EventFactory events;
-  private final ObjectProvider<CourseGenerator> generator;
   private final GenerationProperties generation;
   private final IdempotencyProperties idempotencyProps;
-  private final PipelineProperties pipeline;
   private final TransactionTemplate tx;
 
   public CourseService(
@@ -57,23 +42,21 @@ public class CourseService {
       EnrollmentRepository enrollments,
       IdempotencyRepository idempotency,
       JobRepository jobs,
+      StaleJobGuard staleJobs,
       OutboxRepository outbox,
       EventFactory events,
-      ObjectProvider<CourseGenerator> generator,
       GenerationProperties generation,
       IdempotencyProperties idempotencyProps,
-      PipelineProperties pipeline,
       TransactionTemplate tx) {
     this.courses = courses;
     this.enrollments = enrollments;
     this.idempotency = idempotency;
     this.jobs = jobs;
+    this.staleJobs = staleJobs;
     this.outbox = outbox;
     this.events = events;
-    this.generator = generator;
     this.generation = generation;
     this.idempotencyProps = idempotencyProps;
-    this.pipeline = pipeline;
     this.tx = tx;
   }
 
@@ -86,19 +69,13 @@ public class CourseService {
       return replay.get();
     }
 
-    Decision decision;
     try {
-      decision = tx.execute(status -> decide(userId, idempotencyKey, requestHash, topic));
+      return tx.execute(status -> decide(userId, idempotencyKey, requestHash, topic));
     } catch (KeyTakenConcurrently e) {
       // A concurrent request with the same key committed first; its transaction is the answer.
       return replay(userId, idempotencyKey, requestHash)
           .orElseThrow(() -> new IllegalStateException("idempotency key vanished", e));
     }
-
-    if (decision.startGeneration() && !pipeline.async()) {
-      generate(decision.result(), topic);
-    }
-    return decision.result();
   }
 
   private Optional<CourseRequestResult> replay(UUID userId, String key, byte[] requestHash) {
@@ -113,43 +90,46 @@ public class CourseService {
         });
   }
 
-  private record Decision(CourseRequestResult result, boolean startGeneration) {}
-
-  private Decision decide(UUID userId, String key, byte[] requestHash, NormalizedTopic topic) {
+  private CourseRequestResult decide(
+      UUID userId, String key, byte[] requestHash, NormalizedTopic topic) {
     int pv = generation.promptVersion();
     UUID courseId = UuidV7.next();
-    Decision decision;
+    CourseRequestResult result;
 
     if (courses.insertIfAbsent(courseId, topic, pv, userId)) {
-      decision = startNewJob(userId, courseId, topic);
+      result = startNewJob(userId, courseId, topic);
     } else {
       CourseRepository.CourseRef existing = courses.lockByTopic(topic.hash(), pv);
-      if ("FAILED".equals(existing.status()) && courses.resetFailed(existing.id())) {
-        decision = startNewJob(userId, existing.id(), topic);
+      String status = existing.status();
+      // Joining a stuck generation would hand this user a job that never finishes: past
+      // ttl.jobs.max-age it is failed here, in this transaction, and retried below.
+      if ("GENERATING".equals(status) && staleJobs.resolve(jobs.latestCourseJob(existing.id()))) {
+        status = "FAILED";
+      }
+      if ("FAILED".equals(status) && courses.resetFailed(existing.id())) {
+        result = startNewJob(userId, existing.id(), topic);
         // Everyone already enrolled follows the new job, not the failed one.
-        enrollments.repointCourse(existing.id(), decision.result().jobId());
+        enrollments.repointCourse(existing.id(), result.jobId());
       } else {
         UUID jobId = jobs.latestCourseJob(existing.id());
         enrollments.enrollIfAbsent(userId, existing.id(), jobId, true);
-        decision = new Decision(new CourseRequestResult(jobId, existing.id(), true), false);
+        result = new CourseRequestResult(jobId, existing.id(), true);
       }
     }
 
-    if (!idempotency.claim(userId, key, requestHash, decision.result(), idempotencyProps.ttl())) {
+    if (!idempotency.claim(userId, key, requestHash, result, idempotencyProps.ttl())) {
       throw new KeyTakenConcurrently();
     }
-    return decision;
+    return result;
   }
 
-  private Decision startNewJob(UUID userId, UUID courseId, NormalizedTopic topic) {
+  private CourseRequestResult startNewJob(UUID userId, UUID courseId, NormalizedTopic topic) {
     UUID jobId = UuidV7.next();
     jobs.insertCourseJob(jobId, userId, courseId);
     enrollments.enrollAsGenerator(userId, courseId, jobId);
-    if (pipeline.async()) {
-      outbox.enqueue(
-          Topics.COURSE_REQUESTED, courseId.toString(), courseRequested(jobId, courseId, topic));
-    }
-    return new Decision(new CourseRequestResult(jobId, courseId, false), true);
+    outbox.enqueue(
+        Topics.COURSE_REQUESTED, courseId.toString(), courseRequested(jobId, courseId, topic));
+    return new CourseRequestResult(jobId, courseId, false);
   }
 
   /** contracts/events/course.requested: no provider choice, which is a worker concern. */
@@ -169,52 +149,6 @@ public class CourseService {
         .put("min", generation.lessonsPerModule().min())
         .put("max", generation.lessonsPerModule().max());
     return env.event();
-  }
-
-  private void generate(CourseRequestResult result, NormalizedTopic topic) {
-    UUID jobId = result.jobId();
-    UUID courseId = result.courseId();
-    if (!jobs.start(jobId)) {
-      return;
-    }
-    try {
-      GeneratedCourse course =
-          generator
-              .getObject()
-              .generate(
-                  new GenerationRequest(
-                      topic.display(),
-                      topic.norm(),
-                      generation.promptVersion(),
-                      generation.modules(),
-                      generation.lessonsPerModule()));
-      checkShape(course);
-      tx.executeWithoutResult(status -> {
-        courses.saveGenerated(courseId, course);
-        jobs.complete(jobId, course.lessonCount());
-      });
-    } catch (RuntimeException e) {
-      String reason =
-          e instanceof GenerationException ? e.getMessage() : "internal error during generation";
-      log.warn("generation failed job={} course={}", jobId, courseId, e);
-      tx.executeWithoutResult(status -> {
-        courses.markFailed(courseId);
-        jobs.fail(jobId, reason);
-      });
-    }
-  }
-
-  /** Last line of defence; the worker validates content against the full contracts. */
-  private void checkShape(GeneratedCourse course) {
-    if (!generation.modules().contains(course.modules().size())) {
-      throw new GenerationException("module count " + course.modules().size() + " out of range");
-    }
-    for (GeneratedCourse.Module module : course.modules()) {
-      if (!generation.lessonsPerModule().contains(module.lessons().size())) {
-        throw new GenerationException(
-            "lesson count " + module.lessons().size() + " out of range in " + module.title());
-      }
-    }
   }
 
   /** Signals that the idempotency claim lost a race; the transaction must roll back. */

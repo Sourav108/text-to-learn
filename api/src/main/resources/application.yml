@@ -15,7 +15,6 @@ spring:
     problemdetails:
       enabled: true
   kafka:
-    # Used only in async mode (ttl.pipeline.mode=async); sync mode never connects.
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     producer:
       acks: all
@@ -59,25 +58,20 @@ ttl:
     ttl: PT24H               # a key can be replayed (or must not be reused) for 24 hours
     cleanup-interval: PT1H   # ISO-8601: also read by @Scheduled
     cleanup-batch-size: 1000
-  pipeline:
-    # sync: POST /courses generates in the request via ttl.generator (Milestone 1).
-    # async: POST /courses writes course.requested to the outbox; Kafka and the workers do the
-    # rest. Part A of Milestone 2 stops at lesson fan-out, so sync stays the default until part B.
-    mode: ${TTL_PIPELINE_MODE:sync}
   outbox:
     poll-interval: PT0.2S   # pause between relay runs when the outbox is empty
     batch-size: 100
     send-timeout: PT35S     # > producer delivery.timeout.ms
     retention: P7D          # published rows are deleted after this
     cleanup-interval: PT1H
-  generator:
-    # Sync mode only. worker: call the Go worker over HTTP. stub: offline placeholder course.
-    mode: ${TTL_GENERATOR_MODE:worker}
-  worker:
-    base-url: ${WORKER_URL:http://localhost:8081}
-    connect-timeout: PT2S
-    # Longer than the worker's GENERATE_TIMEOUT (120s) so the worker reports its own timeout first.
-    read-timeout: ${WORKER_READ_TIMEOUT:PT150S}
+  jobs:
+    # A running job with no progress for this long (no lesson result; before the first result,
+    # since creation) is failed when next read: the stuck-job bound until the Milestone 3 sweeper.
+    max-age: ${TTL_JOB_MAX_AGE:PT1H}
+  sse:
+    keep-alive: PT15S   # ': ping' after this much idle time (Cloudflare's idle timeout is longer)
+    timeout: PT30M      # longest a stream stays open; the client reconnects and gets a snapshot
+    reconnect: PT3S     # 'retry:' sent to clients
 
 management:
   endpoints:

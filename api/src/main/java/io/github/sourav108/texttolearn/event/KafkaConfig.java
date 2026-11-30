@@ -1,12 +1,10 @@
 package io.github.sourav108.texttolearn.event;
 
-import io.github.sourav108.texttolearn.pipeline.PipelineProperties;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -15,7 +13,7 @@ import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.util.backoff.ExponentialBackOff;
 
 /**
- * Error handling for the API's Kafka listeners (async mode only).
+ * Error handling for the API's Kafka listeners.
  *
  * <ul>
  *   <li>{@link InvalidEventException} (including an unknown {@code schemaVersion}): no retry,
@@ -28,7 +26,6 @@ import org.springframework.util.backoff.ExponentialBackOff;
  * attempts} and {@code first_failed_at}, alongside Spring's own {@code kafka_dlt-*} headers.
  */
 @Configuration(proxyBeanMethods = false)
-@ConditionalOnProperty(name = PipelineProperties.MODE, havingValue = "async")
 public class KafkaConfig {
 
   /** Attempts (first try included) for errors that may be transient. */

@@ -2,8 +2,10 @@
 // topics, does the work, publishes the result event, and only then commits
 // the record's offset. A crash at any point means redelivery, never loss.
 //
-// Milestone 2 part A handles course.requested -> course.outlined; part B adds
-// lesson.requested -> lesson.completed.
+// It handles course.requested -> course.outlined and lesson.requested ->
+// lesson.completed. A generation failure is not an error here: it is
+// published as a FAILED result (with the usage so far), so the API can finish
+// the job. Retries and repair arrive in Milestone 3.
 //
 // Records are processed in order within a partition, and up to Concurrency
 // partitions at once. With a real provider Concurrency is 1 (see config):
@@ -45,9 +47,11 @@ const (
 // maxErrorMessage is the contract's limit on error.message.
 const maxErrorMessage = 2000
 
-// OutlineGenerator produces a validated outline (generate.Service in production).
-type OutlineGenerator interface {
+// Generator produces validated outlines and lessons (generate.Service in
+// production). Errors are *generate.Failure where the class is known.
+type Generator interface {
 	Outline(ctx context.Context, req generate.Request) (json.RawMessage, generate.Usage, error)
+	Lesson(ctx context.Context, req llm.LessonRequest) (json.RawMessage, generate.Usage, error)
 }
 
 // Config configures a Consumer.
@@ -70,21 +74,21 @@ type Consumer struct {
 	cfg       Config
 	client    *kgo.Client
 	contracts *contracts.Set
-	outlines  OutlineGenerator
+	gen       Generator
 	log       *slog.Logger
 	assigned  atomic.Bool
 	commitMu  sync.Mutex
 }
 
 // Topics the worker consumes.
-var consumed = []string{events.TopicCourseRequested}
+var consumed = []string{events.TopicCourseRequested, events.TopicLessonRequested}
 
 // New creates the client and starts joining the group in the background.
-func New(cfg Config, set *contracts.Set, outlines OutlineGenerator, log *slog.Logger) (*Consumer, error) {
+func New(cfg Config, set *contracts.Set, gen Generator, log *slog.Logger) (*Consumer, error) {
 	if cfg.Concurrency < 1 {
 		return nil, errors.New("consumer: concurrency must be >= 1")
 	}
-	c := &Consumer{cfg: cfg, contracts: set, outlines: outlines, log: log}
+	c := &Consumer{cfg: cfg, contracts: set, gen: gen, log: log}
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(cfg.Brokers...),
 		kgo.ConsumerGroup(cfg.Group),
@@ -236,6 +240,8 @@ func (c *Consumer) handle(ctx context.Context, r *kgo.Record) []*kgo.Record {
 	switch r.Topic {
 	case events.TopicCourseRequested:
 		return []*kgo.Record{c.courseRequested(ctx, r, env)}
+	case events.TopicLessonRequested:
+		return []*kgo.Record{c.lessonRequested(ctx, r, env)}
 	default:
 		return []*kgo.Record{c.dlq(r, ClassInvalidEvent, "worker does not handle topic "+r.Topic)}
 	}
@@ -257,20 +263,16 @@ func (c *Consumer) courseRequested(ctx context.Context, r *kgo.Record, env event
 	tctx, cancel := context.WithTimeout(ctx, c.cfg.TaskTimeout)
 	defer cancel()
 	start := time.Now()
-	outline, usage, err := c.outlines.Outline(tctx, req)
+	outline, usage, err := c.gen.Outline(tctx, req)
 	if usage.Calls == nil {
 		usage.Calls = []llm.Call{}
 	}
 	payload := events.CourseOutlined{Status: "OK", Outline: outline, Usage: usage}
 	if err != nil {
-		var f *generate.Failure
-		if !errors.As(err, &f) {
-			f = &generate.Failure{Class: generate.ClassInternal, Msg: err.Error()}
-		}
-		payload = events.CourseOutlined{Status: "FAILED", Usage: usage,
-			Error: &events.Error{Class: f.Class, Message: truncate(f.Msg, maxErrorMessage)}}
+		e := failure(err)
+		payload = events.CourseOutlined{Status: "FAILED", Usage: usage, Error: e}
 		c.log.Warn("outline failed", "jobId", env.JobID, "courseId", env.CourseID, "topicNorm", p.TopicNorm,
-			"class", f.Class, "error", f.Msg, "calls", len(usage.Calls), "elapsed", time.Since(start))
+			"class", e.Class, "error", e.Message, "calls", len(usage.Calls), "elapsed", time.Since(start))
 	} else {
 		c.log.Info("outline generated", "jobId", env.JobID, "courseId", env.CourseID, "topicNorm", p.TopicNorm,
 			"calls", len(usage.Calls), "elapsed", time.Since(start))
@@ -292,6 +294,65 @@ func (c *Consumer) courseRequested(ctx context.Context, r *kgo.Record, env event
 		Topic: events.TopicCourseOutlined, Key: []byte(env.CourseID), Value: value,
 		Headers: passThrough(r, "traceparent"),
 	}
+}
+
+// lessonRequested generates one lesson and returns the lesson.completed
+// record (SUCCEEDED with the content, or FAILED with the error and the usage
+// so far), keyed by course id so one course's results stay in order.
+func (c *Consumer) lessonRequested(ctx context.Context, r *kgo.Record, env events.Envelope) *kgo.Record {
+	var p events.LessonRequested
+	_ = json.Unmarshal(env.Payload, &p) // the contract check passed
+	req := llm.LessonRequest{
+		LessonID: p.LessonID, Revision: p.Revision, PromptVersion: p.PromptVersion,
+		CourseTitle: p.CourseTitle, ModuleTitle: p.ModuleTitle, ModuleObjectives: p.ModuleObjectives,
+		LessonTitle: p.LessonTitle, SiblingLessonTitles: p.SiblingLessonTitles,
+	}
+
+	tctx, cancel := context.WithTimeout(ctx, c.cfg.TaskTimeout)
+	defer cancel()
+	start := time.Now()
+	content, usage, err := c.gen.Lesson(tctx, req)
+	if usage.Calls == nil {
+		usage.Calls = []llm.Call{}
+	}
+	payload := events.LessonCompleted{
+		LessonID: p.LessonID, Revision: p.Revision, Status: "SUCCEEDED", Content: content,
+		ContentSchemaVersion: events.ContentSchemaVersion, Usage: usage,
+	}
+	if err != nil {
+		e := failure(err)
+		payload.Status, payload.Content, payload.Error = "FAILED", nil, e
+		c.log.Warn("lesson failed", "jobId", env.JobID, "courseId", env.CourseID, "lessonId", p.LessonID,
+			"class", e.Class, "error", e.Message, "calls", len(usage.Calls), "elapsed", time.Since(start))
+	} else {
+		c.log.Info("lesson generated", "jobId", env.JobID, "courseId", env.CourseID, "lessonId", p.LessonID,
+			"calls", len(usage.Calls), "elapsed", time.Since(start))
+	}
+
+	value, err := c.event(events.TopicLessonCompleted, env, payload)
+	if err != nil {
+		c.log.Error("lesson.completed failed its own contract", "jobId", env.JobID, "lessonId", p.LessonID, "err", err)
+		payload.Status, payload.Content = "FAILED", nil
+		payload.Error = &events.Error{Class: generate.ClassInternal, Message: truncate(err.Error(), maxErrorMessage)}
+		value, err = c.event(events.TopicLessonCompleted, env, payload)
+		if err != nil {
+			// Unreachable unless the contract changed under us; dead-letter the task.
+			return c.dlq(r, ClassInvalidEvent, "cannot build a valid lesson.completed: "+err.Error())
+		}
+	}
+	return &kgo.Record{
+		Topic: events.TopicLessonCompleted, Key: []byte(env.CourseID), Value: value,
+		Headers: passThrough(r, "traceparent"),
+	}
+}
+
+// failure turns a generation error into an event error object.
+func failure(err error) *events.Error {
+	var f *generate.Failure
+	if !errors.As(err, &f) {
+		f = &generate.Failure{Class: generate.ClassInternal, Msg: err.Error()}
+	}
+	return &events.Error{Class: f.Class, Message: truncate(f.Msg, maxErrorMessage)}
 }
 
 // event builds an envelope and checks it against the event's contract.

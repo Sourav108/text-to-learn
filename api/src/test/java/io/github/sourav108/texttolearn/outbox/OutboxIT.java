@@ -5,9 +5,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import io.github.sourav108.texttolearn.event.EventSchemas;
 import io.github.sourav108.texttolearn.event.Topics;
 import io.github.sourav108.texttolearn.job.JobRepository;
+import io.github.sourav108.texttolearn.sse.JobEventBus;
 import io.github.sourav108.texttolearn.support.Api;
-import io.github.sourav108.texttolearn.support.AsyncIntegrationTest;
 import io.github.sourav108.texttolearn.support.Await;
+import io.github.sourav108.texttolearn.support.IntegrationTest;
 import io.github.sourav108.texttolearn.support.KafkaTestClient;
 import io.github.sourav108.texttolearn.support.RecordingPublisherConfig.RecordingPublisher;
 import io.github.sourav108.texttolearn.support.TestJwts;
@@ -30,7 +31,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
-@AsyncIntegrationTest
+@IntegrationTest
 class OutboxIT {
 
   private static final Duration TIMEOUT = Duration.ofSeconds(20);
@@ -43,6 +44,7 @@ class OutboxIT {
   @Autowired private TransactionTemplate tx;
   @Autowired private OutboxRepository outbox;
   @Autowired private JobRepository jobs;
+  @Autowired private JobEventBus bus;
   @Autowired private RecordingPublisher publisher;
   @Autowired private KafkaTestClient kafka;
   @Autowired private EventSchemas schemas;
@@ -123,7 +125,7 @@ class OutboxIT {
     try (ExecutorService pool = Executors.newFixedThreadPool(relays)) {
       List<Future<?>> runs = new ArrayList<>();
       for (int r = 0; r < relays; r++) {
-        OutboxRelay relay = new OutboxRelay(outbox, publisher, jobs, tx, 7);
+        OutboxRelay relay = new OutboxRelay(outbox, publisher, jobs, bus, tx, 7);
         runs.add(
             pool.submit(() -> {
               start.await();

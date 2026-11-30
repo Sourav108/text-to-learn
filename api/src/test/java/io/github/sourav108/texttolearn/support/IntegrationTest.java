@@ -9,12 +9,22 @@ import org.springframework.context.annotation.Import;
 import org.springframework.test.context.ActiveProfiles;
 
 /**
- * Full application on a random port, with Testcontainers Postgres, locally signed JWTs and the
- * controllable generator. All such tests share one cached context and one container.
+ * Full application on a random port, with Testcontainers Postgres and Kafka (topics from
+ * deploy/kafka/topics.txt), locally signed JWTs and the {@link FakeWorker}. No Go worker runs:
+ * tests either let the fake worker answer a topic ({@link FakeWorker#serve}) or play the worker's
+ * part by producing its events. All such tests share one cached context and one set of containers.
  */
 @Target(ElementType.TYPE)
 @Retention(RetentionPolicy.RUNTIME)
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = {"ttl.outbox.poll-interval=PT0.05S", "ttl.sse.keep-alive=PT0.5S"})
 @ActiveProfiles("test")
-@Import({TestcontainersConfig.class, TestJwtConfig.class, GeneratorTestConfig.class})
+@Import({
+  TestcontainersConfig.class,
+  KafkaTestConfig.class,
+  TestJwtConfig.class,
+  RecordingPublisherConfig.class,
+  FakeWorkerConfig.class
+})
 public @interface IntegrationTest {}

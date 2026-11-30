@@ -1,10 +1,10 @@
 // Package generate calls the provider and validates what it returns. Outline
-// serves the Kafka outline step; Generate produces a whole course
-// synchronously (outline first, then every lesson in parallel) for the
-// dev-only POST /v1/generate. Every model output is validated against the full
-// contract (contracts/llm) and the semantic rules, whatever the provider was
-// sent. Milestone 1 has no retries and no repair: the first invalid output or
-// provider error fails the course.
+// serves the Kafka outline step (course.requested -> course.outlined) and
+// Lesson the lesson step (lesson.requested -> lesson.completed). Every model
+// output is validated against the full contract (contracts/llm) and the
+// semantic rules, whatever the provider was sent. There are no retries and no
+// repair until Milestone 3: the first invalid output or provider error fails
+// the task.
 package generate
 
 import (
@@ -16,13 +16,11 @@ import (
 	"strings"
 	"sync"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/Sourav108/text-to-learn/worker/internal/contracts"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm"
 )
 
-// Request is the POST /v1/generate body (contracts/http/generate-request).
+// Request asks for a course outline (the course.requested payload).
 type Request struct {
 	Topic         string          `json:"topic"`
 	TopicNorm     string          `json:"topicNorm"`
@@ -35,14 +33,7 @@ type Usage struct {
 	Calls []llm.Call `json:"calls"`
 }
 
-// Response is the 200 body (contracts/http/generate-response).
-type Response struct {
-	Outline json.RawMessage     `json:"outline"`
-	Lessons [][]json.RawMessage `json:"lessons"`
-	Usage   Usage               `json:"usage"`
-}
-
-// Error classes (contracts/http/generate-error error.class).
+// Error classes, reported as error.class in course.outlined and lesson.completed.
 const (
 	ClassProviderError   = "PROVIDER_ERROR"
 	ClassRateLimited     = "RATE_LIMITED"
@@ -65,14 +56,13 @@ func (f *Failure) Error() string { return f.Class + ": " + f.Msg }
 
 // Service orchestrates one provider.
 type Service struct {
-	provider    llm.Provider
-	contracts   *contracts.Set
-	concurrency int
+	provider  llm.Provider
+	contracts *contracts.Set
 }
 
-// New returns a Service generating up to concurrency lessons at once.
-func New(p llm.Provider, set *contracts.Set, concurrency int) *Service {
-	return &Service{provider: p, contracts: set, concurrency: max(1, concurrency)}
+// New returns a Service for one provider.
+func New(p llm.Provider, set *contracts.Set) *Service {
+	return &Service{provider: p, contracts: set}
 }
 
 type recorder struct {
@@ -98,7 +88,13 @@ func (r *recorder) usage() Usage {
 // the usage so far.
 func (s *Service) Outline(ctx context.Context, req Request) (json.RawMessage, Usage, error) {
 	rec := &recorder{}
-	raw, _, err := s.outline(ctx, rec, req)
+	res, err := s.provider.GenerateOutline(ctx, llm.OutlineRequest{
+		Topic: req.Topic, TopicNorm: req.TopicNorm, PromptVersion: req.PromptVersion, Constraints: req.Constraints,
+	})
+	var outline Outline
+	raw, err := s.accept(rec, res, err, contracts.CourseOutline, "outline", &outline, func() []string {
+		return checkOutline(outline, req.Constraints)
+	})
 	if err != nil {
 		f := s.classify(ctx, err)
 		f.Usage = rec.usage()
@@ -107,70 +103,23 @@ func (s *Service) Outline(ctx context.Context, req Request) (json.RawMessage, Us
 	return raw, rec.usage(), nil
 }
 
-func (s *Service) outline(ctx context.Context, rec *recorder, req Request) (json.RawMessage, Outline, error) {
-	res, err := s.provider.GenerateOutline(ctx, llm.OutlineRequest{
-		Topic: req.Topic, TopicNorm: req.TopicNorm, PromptVersion: req.PromptVersion, Constraints: req.Constraints,
-	})
-	var outline Outline
-	raw, err := s.accept(rec, res, err, contracts.CourseOutline, "outline", &outline, func() []string {
-		return checkOutline(outline, req.Constraints)
-	})
-	return raw, outline, err
-}
-
-// Generate returns the whole course or a *Failure. It backs the dev-only
-// POST /v1/generate provider smoke test; the API no longer calls it.
-func (s *Service) Generate(ctx context.Context, req Request) (*Response, error) {
+// Lesson generates and validates one lesson's content: the lesson step of the
+// Kafka pipeline (lesson.requested -> lesson.completed). It returns the
+// compact content JSON and the usage of every call, or a *Failure carrying
+// the usage so far.
+func (s *Service) Lesson(ctx context.Context, req llm.LessonRequest) (json.RawMessage, Usage, error) {
 	rec := &recorder{}
-	fail := func(err error) (*Response, error) {
+	res, err := s.provider.GenerateLesson(ctx, req)
+	var parsed Lesson
+	raw, err := s.accept(rec, res, err, contracts.LessonContent, "lesson", &parsed, func() []string {
+		return checkLesson(parsed, req.LessonTitle)
+	})
+	if err != nil {
 		f := s.classify(ctx, err)
 		f.Usage = rec.usage()
-		return nil, f
+		return nil, f.Usage, f
 	}
-
-	outlineRaw, outline, err := s.outline(ctx, rec, req)
-	if err != nil {
-		return fail(err)
-	}
-
-	lessons := make([][]json.RawMessage, len(outline.Modules))
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(s.concurrency)
-	for m, mod := range outline.Modules {
-		lessons[m] = make([]json.RawMessage, len(mod.Lessons))
-		titles := make([]string, len(mod.Lessons))
-		for l, les := range mod.Lessons {
-			titles[l] = les.Title
-		}
-		for l, les := range mod.Lessons {
-			g.Go(func() error {
-				siblings := make([]string, 0, len(titles)-1)
-				for i, t := range titles {
-					if i != l {
-						siblings = append(siblings, t)
-					}
-				}
-				res, err := s.provider.GenerateLesson(gctx, llm.LessonRequest{
-					TopicNorm: req.TopicNorm, PromptVersion: req.PromptVersion,
-					CourseTitle: outline.Title, ModuleTitle: mod.Title, ModuleObjectives: mod.Objectives,
-					LessonTitle: les.Title, SiblingLessonTitles: siblings, ModuleIndex: m, LessonIndex: l,
-				})
-				var parsed Lesson
-				raw, err := s.accept(rec, res, err, contracts.LessonContent, fmt.Sprintf("lesson %d.%d", m+1, l+1), &parsed, func() []string {
-					return checkLesson(parsed, les.Title)
-				})
-				if err != nil {
-					return err
-				}
-				lessons[m][l] = raw
-				return nil
-			})
-		}
-	}
-	if err := g.Wait(); err != nil {
-		return fail(err)
-	}
-	return &Response{Outline: outlineRaw, Lessons: lessons, Usage: rec.usage()}, nil
+	return raw, rec.usage(), nil
 }
 
 // accept records the call, validates the output against the full contract,

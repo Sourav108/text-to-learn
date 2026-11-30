@@ -1,17 +1,15 @@
 package io.github.sourav108.texttolearn.outbox;
 
 import io.github.sourav108.texttolearn.job.JobRepository;
-import io.github.sourav108.texttolearn.pipeline.PipelineProperties;
+import io.github.sourav108.texttolearn.sse.JobEventBus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Runs the relay on a fixed delay, and deletes old published rows. Async mode only. */
+/** Runs the relay on a fixed delay, and deletes old published rows. */
 @Component
-@ConditionalOnProperty(name = PipelineProperties.MODE, havingValue = "async")
 public class OutboxScheduler {
 
   private static final Logger log = LoggerFactory.getLogger(OutboxScheduler.class);
@@ -26,9 +24,10 @@ public class OutboxScheduler {
       OutboxRepository outbox,
       OutboxPublisher publisher,
       JobRepository jobs,
+      JobEventBus bus,
       TransactionTemplate tx,
       OutboxProperties props) {
-    this.relay = new OutboxRelay(outbox, publisher, jobs, tx, props.batchSize());
+    this.relay = new OutboxRelay(outbox, publisher, jobs, bus, tx, props.batchSize());
     this.outbox = outbox;
     this.props = props;
   }
