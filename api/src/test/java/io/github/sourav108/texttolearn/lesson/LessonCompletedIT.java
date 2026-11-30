@@ -23,6 +23,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
 /**
@@ -134,6 +135,37 @@ class LessonCompletedIT {
     assertThat(lesson.get("status").asString()).isEqualTo("SUCCEEDED");
     assertThat(lesson.get("contentSchemaVersion").asInt()).isEqualTo(1);
     assertThat(lesson.at("/content/title").asString()).isEqualTo("Consumer groups");
+    assertThat(lesson.at("/generatedBy/provider").asString()).isEqualTo("gemini");
+    assertThat(lesson.at("/generatedBy/model").asString()).isEqualTo("gemini-flash");
+  }
+
+  /** Failover shows in usage; the lesson records the provider whose output was accepted. */
+  @Test
+  void aLessonRecordsTheProviderThatServedItAfterAFailover() throws IOException {
+    ObjectNode event = succeeded(lessons.get(2));
+    ArrayNode calls = ((ObjectNode) event.at("/payload/usage")).putArray("calls");
+    calls.add(call("gemini", "gemini-flash-lite-001", "RATE_LIMITED"));
+    calls.add(call("groq", "openai/gpt-oss-120b", "INVALID_SCHEMA"));
+    calls.add(call("groq", "openai/gpt-oss-120b", "OK"));
+    send(event);
+    send(failed(lessons.get(3)));
+    Await.until("2 results in", () -> doneLessons() == 1 && failedLessons() == 1);
+
+    JsonNode served = api.body(api.get("/lessons/" + lessons.get(2), alice));
+    assertThat(served.at("/generatedBy/provider").asString()).isEqualTo("groq");
+    assertThat(served.at("/generatedBy/model").asString()).isEqualTo("openai/gpt-oss-120b");
+    JsonNode failedLesson = api.body(api.get("/lessons/" + lessons.get(3), alice));
+    assertThat(failedLesson.get("generatedBy").isNull()).isTrue();
+  }
+
+  private ObjectNode call(String provider, String model, String outcome) {
+    ObjectNode c = json.createObjectNode();
+    c.put("purpose", "LESSON").put("provider", provider).put("model", model);
+    c.put("promptTokens", 10)
+        .put("completionTokens", 20)
+        .put("latencyMs", 30)
+        .put("outcome", outcome);
+    return c;
   }
 
   @Test
@@ -296,6 +328,13 @@ class LessonCompletedIT {
 
   private int doneLessons() {
     return jdbc.sql("SELECT done_lessons FROM jobs WHERE id = :id")
+        .param("id", jobId)
+        .query(Integer.class)
+        .single();
+  }
+
+  private int failedLessons() {
+    return jdbc.sql("SELECT failed_lessons FROM jobs WHERE id = :id")
         .param("id", jobId)
         .query(Integer.class)
         .single();

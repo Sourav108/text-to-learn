@@ -38,12 +38,18 @@ public class LessonRepository {
    * @return false for a duplicate or stale result
    */
   public boolean markSucceeded(
-      UUID lessonId, UUID courseId, int revision, String contentJson, int contentSchemaVersion) {
+      UUID lessonId,
+      UUID courseId,
+      int revision,
+      String contentJson,
+      int contentSchemaVersion,
+      LessonView.GeneratedBy generatedBy) {
     return jdbc.sql(
                 """
                 UPDATE lessons
                 SET status = 'SUCCEEDED', content = CAST(:content AS jsonb),
-                    content_schema_version = :csv, last_error = NULL, updated_at = now()
+                    content_schema_version = :csv, last_error = NULL, updated_at = now(),
+                    generated_by_provider = :provider, generated_by_model = :model
                 WHERE id = :id AND course_id = :course AND revision = :revision
                   AND status = 'QUEUED'
                 """)
@@ -52,6 +58,8 @@ public class LessonRepository {
             .param("revision", revision)
             .param("content", contentJson)
             .param("csv", contentSchemaVersion)
+            .param("provider", generatedBy == null ? null : generatedBy.provider())
+            .param("model", generatedBy == null ? null : generatedBy.model())
             .update()
         == 1;
   }
@@ -176,7 +184,7 @@ public class LessonRepository {
             """
             SELECT l.id, l.course_id, l.module_id, m.position AS module_position, l.position,
                    l.title, l.status, l.content_schema_version, l.content::text AS content,
-                   l.updated_at
+                   l.generated_by_provider, l.generated_by_model, l.updated_at
             FROM lessons l
             JOIN modules m ON m.id = l.module_id
             JOIN enrollments e ON e.course_id = l.course_id AND e.user_id = :user
@@ -186,6 +194,7 @@ public class LessonRepository {
         .param("user", userId)
         .query((rs, i) -> {
           String content = rs.getString("content");
+          String provider = rs.getString("generated_by_provider");
           return new LessonView(
               rs.getObject("id", UUID.class),
               rs.getObject("course_id", UUID.class),
@@ -196,6 +205,9 @@ public class LessonRepository {
               rs.getString("status"),
               rs.getObject("content_schema_version", Integer.class),
               content == null ? null : json.readTree(content),
+              provider == null
+                  ? null
+                  : new LessonView.GeneratedBy(provider, rs.getString("generated_by_model")),
               rs.getObject("updated_at", OffsetDateTime.class));
         })
         .optional();

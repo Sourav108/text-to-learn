@@ -7,7 +7,8 @@ import tools.jackson.databind.JsonNode;
 /**
  * One lesson with its content, returned by {@code GET /lessons/{id}}. {@code content} follows
  * contracts/llm/lesson-content at {@code contentSchemaVersion}; both are null until the lesson has
- * SUCCEEDED.
+ * SUCCEEDED. {@code generatedBy} is the provider and model whose output was accepted (null until
+ * SUCCEEDED, and for lessons stored before it was recorded).
  */
 public record LessonView(
     UUID id,
@@ -19,4 +20,9 @@ public record LessonView(
     String status,
     Integer contentSchemaVersion,
     JsonNode content,
-    OffsetDateTime updatedAt) {}
+    GeneratedBy generatedBy,
+    OffsetDateTime updatedAt) {
+
+  /** The LLM provider ({@code gemini}, {@code groq} or {@code fake}) and model that served it. */
+  public record GeneratedBy(String provider, String model) {}
+}
