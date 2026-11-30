@@ -32,6 +32,9 @@ dependencies {
     // Validates consumed Kafka events against contracts/events (on the classpath, see processResources).
     implementation("com.networknt:json-schema-validator:3.0.9")
     implementation("org.flywaydb:flyway-database-postgresql")
+    // GET /lessons/{id}/pdf: OpenPDF (LGPL/MPL) with the Liberation TTFs (Latin, Greek, Cyrillic).
+    implementation("com.github.librepdf:openpdf:3.0.6")
+    implementation("com.github.librepdf:openpdf-fonts-extra:3.0.6")
     runtimeOnly("org.postgresql:postgresql")
 
     testImplementation(platform(SpringBootPlugin.BOM_COORDINATES))

@@ -134,6 +134,9 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:19092
       # Per-user rate limiting. Not a readiness dependency: it fails open without Redis.
       REDIS_HOST: redis
+      # Module videos. Empty (the default) turns lookups off and modules show a YouTube search
+      # link. Server-side only: set it in your shell or the git-ignored deploy/compose/.env.
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
       interval: 10s
@@ -182,6 +185,9 @@ services:
       BREAKER_FAILURES: ${BREAKER_FAILURES:-}
       BREAKER_OPEN_FOR: ${BREAKER_OPEN_FOR:-}
       FAKE_LATENCY: ${FAKE_LATENCY:-200ms}
+      # Spread around FAKE_LATENCY (empty = none), and the seed that makes fake outcomes repeatable.
+      FAKE_LATENCY_JITTER: ${FAKE_LATENCY_JITTER:-}
+      FAKE_SEED: ${FAKE_SEED:-}
       # Fault injection (0..1): provider failures, and truncated JSON (which triggers repair).
       # One value per fake in LLM_PROVIDERS (or one for all): fake,fake with "1,0" is an
       # outage of the primary.

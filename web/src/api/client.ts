@@ -62,11 +62,24 @@ export async function apiFetch<T>(
   return (await res.json()) as T;
 }
 
+/** Like {@link apiFetch}, for a binary response (e.g. a PDF). */
+export async function apiBlob(getToken: GetToken, path: string, signal?: AbortSignal): Promise<Blob> {
+  const send = async (force: boolean) => {
+    const token = await getToken({ force });
+    return fetch(`${config.apiBase}${path}`, { headers: { Authorization: `Bearer ${token}` }, signal });
+  };
+  let res = await send(false);
+  if (res.status === 401) res = await send(true);
+  if (!res.ok) throw await toApiError(res);
+  return res.blob();
+}
+
 export function api(getToken: GetToken) {
   return {
     listCourses: (signal?: AbortSignal) => apiFetch<CourseSummary[]>(getToken, "/courses", {}, signal),
     getCourse: (id: string, signal?: AbortSignal) => apiFetch<CourseView>(getToken, `/courses/${id}`, {}, signal),
     getLesson: (id: string, signal?: AbortSignal) => apiFetch<LessonView>(getToken, `/lessons/${id}`, {}, signal),
+    getLessonPdf: (id: string, signal?: AbortSignal) => apiBlob(getToken, `/lessons/${id}/pdf`, signal),
     getJobCalls: (id: string, signal?: AbortSignal) => apiFetch<JobCalls>(getToken, `/jobs/${id}/calls`, {}, signal),
     /** The key must stay the same when the same request is retried, so the caller supplies it. */
     requestCourse: (topic: string, idempotencyKey: string) =>

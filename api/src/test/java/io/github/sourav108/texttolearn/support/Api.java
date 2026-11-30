@@ -28,6 +28,23 @@ public final class Api {
     return send(req.build());
   }
 
+  /** GET with the body as bytes (e.g. a PDF). */
+  public HttpResponse<byte[]> getBytes(String path, String token) {
+    HttpRequest req =
+        HttpRequest.newBuilder(URI.create(base + path))
+            .header("Authorization", "Bearer " + token)
+            .GET()
+            .build();
+    try {
+      return http.send(req, HttpResponse.BodyHandlers.ofByteArray());
+    } catch (IOException e) {
+      throw new IllegalStateException(e);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
+  }
+
   public HttpResponse<String> postCourse(String token, String idempotencyKey, String topic) {
     String body = json.writeValueAsString(json.createObjectNode().put("topic", topic));
     return postRaw("/courses", token, idempotencyKey, body);

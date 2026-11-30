@@ -31,12 +31,24 @@ export interface LessonSummary {
   status: LessonStatus;
 }
 
+/** A cached YouTube search result for a module (the API holds the key; the browser never does). */
+export interface Video {
+  videoId: string;
+  title: string;
+  channelTitle: string;
+  thumbnailUrl: string | null;
+}
+
 export interface ModuleView {
   id: string;
   position: number;
   title: string;
   objectives: string[];
   videoQuery: string | null;
+  /** Empty while the lookup is pending, or when it is off, failed or out of quota. */
+  videos: Video[];
+  /** A YouTube search for videoQuery, shown when there are no videos. */
+  videoSearchUrl: string | null;
   lessons: LessonSummary[];
 }
 

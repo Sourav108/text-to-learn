@@ -3,6 +3,7 @@ import { api } from "../api/client";
 import { useAuth } from "../auth/auth";
 import { ErrorBox, Loading } from "../components/ErrorBox";
 import { LessonContent } from "../components/LessonContent";
+import { PdfButton } from "../components/PdfButton";
 import { StatusBadge } from "../components/StatusBadge";
 import { useAsync } from "../components/useAsync";
 
@@ -41,7 +42,10 @@ export function LessonPage() {
       ) : !SUPPORTED_CONTENT.has(l.contentSchemaVersion ?? 0) ? (
         <p className="warn">This lesson uses content version {l.contentSchemaVersion}, which this page cannot show yet. Reload to update.</p>
       ) : (
-        <LessonContent content={l.content} />
+        <>
+          <PdfButton lessonId={l.id} fileName={`m${l.modulePosition}-l${l.position}.pdf`} />
+          <LessonContent content={l.content} />
+        </>
       )}
     </div>
   );

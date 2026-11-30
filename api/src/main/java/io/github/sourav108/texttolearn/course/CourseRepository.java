@@ -1,6 +1,9 @@
 package io.github.sourav108.texttolearn.course;
 
 import io.github.sourav108.texttolearn.common.UuidV7;
+import io.github.sourav108.texttolearn.youtube.Video;
+import io.github.sourav108.texttolearn.youtube.VideoQueries;
+import io.github.sourav108.texttolearn.youtube.VideoService;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -25,10 +28,12 @@ public class CourseRepository {
 
   private final JdbcClient jdbc;
   private final JsonMapper json;
+  private final VideoService videos;
 
-  public CourseRepository(JdbcClient jdbc, JsonMapper json) {
+  public CourseRepository(JdbcClient jdbc, JsonMapper json, VideoService videos) {
     this.jdbc = jdbc;
     this.json = json;
+    this.videos = videos;
   }
 
   /**
@@ -272,15 +277,35 @@ public class CourseRepository {
             .param("id", courseId)
             .query((rs, i) -> {
               UUID moduleId = rs.getObject("id", UUID.class);
+              String query = rs.getString("video_query");
               return new CourseView.ModuleView(
                   moduleId,
                   rs.getInt("position"),
                   rs.getString("title"),
                   json.readValue(rs.getString("objectives"), STRING_LIST),
-                  rs.getString("video_query"),
+                  query,
+                  List.of(),
+                  query == null ? null : VideoQueries.searchUrl(query),
                   lessonsByModule.getOrDefault(moduleId, List.of()));
             })
             .list();
+    Map<String, List<Video>> cached =
+        videos.cached(modules.stream().map(CourseView.ModuleView::videoQuery).toList());
+    modules =
+        modules.stream()
+            .map(m ->
+                m.videoQuery() == null
+                    ? m
+                    : new CourseView.ModuleView(
+                        m.id(),
+                        m.position(),
+                        m.title(),
+                        m.objectives(),
+                        m.videoQuery(),
+                        cached.getOrDefault(VideoQueries.normalize(m.videoQuery()), List.of()),
+                        m.videoSearchUrl(),
+                        m.lessons()))
+            .toList();
 
     Header h = header.get();
     return Optional.of(

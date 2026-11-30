@@ -131,8 +131,11 @@ jq -e --argjson total "$total" '
   and (.modules | length) >= 3 and (.modules | length) <= 6
   and all(.modules[]; (.lessons | length) >= 3 and (.lessons | length) <= 5)
   and ([.modules[].lessons[]] | length) == $total
-  and all(.modules[].lessons[]; .status == "SUCCEEDED")' "$OUT/course.json" >/dev/null \
+  and all(.modules[].lessons[]; .status == "SUCCEEDED")
+  and all(.modules[]; (.videos | type) == "array"
+    and (.videoSearchUrl | startswith("https://www.youtube.com/results?search_query=")))' "$OUT/course.json" >/dev/null \
   || fail "unexpected course: $(cat "$OUT/course.json")"
+# No YOUTUBE_API_KEY in the e2e: lookups are off and every module offers a search link instead.
 
 step "Postgres: every lesson's content stored; every lesson.requested published"
 stored=$(psql "SELECT c.status || ':' || count(l.*) FROM courses c JOIN lessons l ON l.course_id = c.id
@@ -179,6 +182,15 @@ node "$ROOT/contracts/scripts/check.mjs" llm/lesson-content.schema.json "$OUT"/l
   || fail "served lesson content does not match contracts/llm/lesson-content"
 echo "$i lessons served and valid; first block of the first lesson:"
 jq -r '.blocks[0] | "  [\(.type)] \(.text // "")"' "$OUT/lesson-0.json"
+
+step "GET /lessons/{id}/pdf: a PDF for an enrolled user, 404 for anyone else"
+curl -sS -o "$OUT/lesson.pdf" -D "$OUT/pdf.headers" -w '%{http_code}' -H "Authorization: Bearer $alice" \
+  "$API/lessons/$(jq -r '.modules[0].lessons[0].id' "$OUT/course.json")/pdf" > "$OUT/pdf.status"
+[[ "$(cat "$OUT/pdf.status")" == 200 ]] || fail "PDF export: HTTP $(cat "$OUT/pdf.status")"
+grep -qi '^content-type: application/pdf' "$OUT/pdf.headers" || fail "PDF export: $(cat "$OUT/pdf.headers")"
+[[ "$(head -c 5 "$OUT/lesson.pdf")" == "%PDF-" ]] || fail "PDF export: not a PDF"
+echo "$(wc -c < "$OUT/lesson.pdf" | tr -d ' ') bytes"
+expect 404 GET "/lessons/$(jq -r '.modules[0].lessons[0].id' "$OUT/course.json")/pdf" "$carol"
 
 step "reconnect after the end: final state from the snapshot, then job.finished, then close"
 sse again "$job_id" "$alice" 10

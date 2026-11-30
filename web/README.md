@@ -1,11 +1,13 @@
 # web
 
-A thin React + Vite + TypeScript client for the API (Milestone 6 part A). It is deliberately small; the backend is the deliverable.
+A thin React + Vite + TypeScript client for the API (Milestone 6). It is deliberately small; the backend is the deliverable.
 
 - **Sign-in:** Auth0 with the Google connection when `VITE_AUTH0_*` is set. Without it, the dev server offers **dev sign-in** for the local compose stack (below).
 - **Prompt form:** `POST /courses` with one `Idempotency-Key` per topic, so retrying the same topic after a network error replays rather than generating twice. Handles `409` (one active generation per user: links to the running course) and `429` (counts down `Retry-After`).
 - **Course list** (`GET /courses`) and **course page** (`GET /courses/{id}`), with live progress from `GET /jobs/{id}/events`.
 - **Lesson viewer** (`GET /lessons/{id}`): headings, paragraphs, code with syntax highlighting (highlight.js, loaded only with the viewer), callouts, lists, and MCQs you can answer. All model text is rendered as text, never as HTML.
+- **Module videos** on the course page: the API's cached YouTube results for each module, or a YouTube search link when there are none. The YouTube key is the API's; the client never has one.
+- **Download PDF** on the lesson page: `GET /lessons/{id}/pdf`, fetched with the bearer token and saved through an object URL (a plain link cannot send the token).
 - **Engineering panel** on the course page: the job's state and counters, the SSE connection (reconnects, snapshots, events), and from `GET /jobs/{id}/calls` which provider/model served each lesson, with failed calls, repairs, failovers (provider change), model switches (same provider, e.g. Groq's rotation or a `fake,fake` chain) and redeliveries. Calls are reported with a lesson's result, so a retry shows up once that lesson finishes, not while it runs.
 - **PARTIAL and FAILED:** a PARTIAL course shows its failed lessons (regenerate is not built yet). A FAILED course offers "Retry generation", which requests the topic again; the API restarts it.
 
