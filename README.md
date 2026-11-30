@@ -224,3 +224,15 @@ docker run --rm -v "$PWD":/src -w /src/worker golangci/golangci-lint:v2.15.0 gol
 - **web:** eslint, `tsc`, vitest and a production build.
 - **compose:** brings up the full stack (with the e2e issuer) and fails unless every container reports healthy and `kafka-init` succeeded. It then checks `create-topics.sh` against the broker and runs the end-to-end test above.
 - **chaos:** the same stack with a second worker; runs `chaos/kill-worker.sh` (SIGKILL workers mid-generation, zero lost jobs) and `chaos/provider-outage.sh` (primary fails every call, the secondary carries the course).
+
+## How this was built
+
+With Claude Code. `PLAN.md` is the design and the brief Claude Code works from; `PLAN-REVIEW.md` is a review of that plan whose changes were folded in before building. Work went one milestone part per branch and PR, and a PR merges only when every CI job is green, compose and chaos included.
+
+Milestones 0–4 and 6 part A were built without subagents. From here on the project rules live in [`CLAUDE.md`](CLAUDE.md), and three subagents in `.claude/agents/` split the work:
+
+- **implementer:** builds one `PLAN.md` milestone item at a time, contracts first, with tests.
+- **reviewer:** read-only; checks a diff against `PLAN.md`, `contracts/` and the reliability rules and reports findings.
+- **test-runner:** runs the api, worker, contracts and web checks and reports; it fixes nothing.
+
+This is a small, new setup, not a proven one: no milestone has been built with it yet. The reviewer is read-only by its instructions and its tool list (no edit tools), not by a sandbox, since it needs Bash to read diffs. CI, not the agents, decides whether a PR can merge.
