@@ -70,6 +70,15 @@ jobs:
     env:
       # Slower fake LLM calls, so the SSE stream in the e2e test sees lessons finish one by one.
       FAKE_LATENCY: 500ms
+      # Inject faults so the e2e run goes through retries and repair. An attempt fails about
+      # 31% of the time (20% provider failure, plus 30% truncated JSON whose repair fails 44% of
+      # the time); with 10 attempts a task gives up about once in 10^5, so the course still
+      # completes. Short backoffs keep the run fast.
+      FAKE_FAILURE_RATE: "0.2"
+      FAKE_INVALID_JSON_RATE: "0.3"
+      MAX_ATTEMPTS: "10"
+      RETRY_BASE_DELAY: 50ms
+      RETRY_MAX_DELAY: 200ms
       # Base stack plus the e2e override: a static JWKS issuer the API trusts instead of Auth0.
       COMPOSE: >-
         docker compose -f deploy/compose/docker-compose.yml
@@ -97,6 +106,7 @@ jobs:
           curl -fsS http://localhost:8081/healthz
           # 200 only once the worker's consumer has joined its group.
           curl -fsS http://localhost:8081/readyz
+          curl -fsS http://localhost:8081/metrics | grep -q '^go_goroutines'
       - name: "End to end: POST /courses -> outbox -> Kafka -> worker -> API, followed over SSE, then GET /lessons"
         run: deploy/compose/e2e/run.sh
       - name: Logs on failure

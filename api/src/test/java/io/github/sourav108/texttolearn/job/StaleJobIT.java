@@ -177,9 +177,9 @@ class StaleJobIT {
 
   @Test
   void aJobStillQueuedCreatedLongerAgoThanTheMaxAgeIsTimedOutFromCreationAsBefore() {
-    // The relay publishes at once here, so put the job back to how it is before relay publish: a job
-    // whose course.requested has not been published yet (the outbox row stays published, so the
-    // relay does not touch it again).
+    // The relay publishes at once here, so put the job back to how it is before relay publish:
+    // a job whose course.requested has not been published yet (the outbox row stays published,
+    // so the relay does not touch it again).
     pickedUp();
     jdbc.sql("UPDATE jobs SET status = 'QUEUED', last_progress_at = NULL WHERE id = :id")
         .param("id", UUID.fromString(jobId))

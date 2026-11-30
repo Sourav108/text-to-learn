@@ -28,15 +28,27 @@ public class OutboxRepository {
    * Adds an event to the outbox. Call inside the transaction that makes the change it announces.
    */
   public void enqueue(String topic, String key, ObjectNode event) {
-    jdbc.sql(
+    enqueue(topic, key, event, Map.of());
+  }
+
+  /**
+   * Adds an event with Kafka headers to the outbox (same transaction rule).
+   *
+   * @return the outbox row id
+   */
+  public long enqueue(String topic, String key, ObjectNode event, Map<String, String> headers) {
+    return jdbc.sql(
             """
-            INSERT INTO outbox (topic, msg_key, payload)
-            VALUES (:topic, :key, CAST(:payload AS jsonb))
+            INSERT INTO outbox (topic, msg_key, payload, headers)
+            VALUES (:topic, :key, CAST(:payload AS jsonb), CAST(:headers AS jsonb))
+            RETURNING id
             """)
         .param("topic", topic)
         .param("key", key)
         .param("payload", json.writeValueAsString(event))
-        .update();
+        .param("headers", json.writeValueAsString(headers))
+        .query(Long.class)
+        .single();
   }
 
   /**

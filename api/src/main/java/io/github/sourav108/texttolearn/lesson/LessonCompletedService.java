@@ -11,6 +11,7 @@ import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -106,7 +107,17 @@ public class LessonCompletedService {
           revision);
       return Result.IGNORED;
     }
+    return countResult(jobId, courseId, lessonId, succeeded);
+  }
 
+  /**
+   * Counts a lesson result that was just stored (the lesson's own conditional update changed a
+   * row), tells SSE streams, and finishes the job and course once every lesson is in. Must run in
+   * the transaction that stored the result: {@code lesson.completed} here, the sweeper's FAILED
+   * lessons in {@link LessonSweeper}.
+   */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public Result countResult(UUID jobId, UUID courseId, UUID lessonId, boolean succeeded) {
     Optional<Progress> counted = jobs.countLessonResult(jobId, courseId, succeeded);
     if (counted.isEmpty()) {
       // The lesson is stored, but its job is not generating (e.g. a different job's result).

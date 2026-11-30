@@ -246,6 +246,12 @@ class CourseOutlinedIT {
     assertThat(KafkaTestClient.header(dead, "error_message")).contains("99");
     assertThat(KafkaTestClient.header(dead, "attempts")).isEqualTo("1");
     assertThat(KafkaTestClient.header(dead, "first_failed_at")).isNotBlank();
+    // Provenance, as on the worker's DLQ records: replay reads the same headers everywhere.
+    assertThat(KafkaTestClient.header(dead, "source_topic")).isEqualTo(Topics.COURSE_OUTLINED);
+    assertThat(KafkaTestClient.header(dead, "source_partition"))
+        .isEqualTo(String.valueOf(sent.partition()));
+    assertThat(KafkaTestClient.header(dead, "source_offset"))
+        .isEqualTo(String.valueOf(sent.offset()));
     kafka.awaitCommitted(API_GROUP, sent, TIMEOUT);
     assertThat(jobStatus(r.jobId())).isEqualTo("OUTLINING");
     assertThat(moduleCount(r.courseId())).isZero();

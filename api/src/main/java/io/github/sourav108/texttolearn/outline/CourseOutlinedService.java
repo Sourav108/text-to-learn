@@ -3,11 +3,9 @@ package io.github.sourav108.texttolearn.outline;
 import io.github.sourav108.texttolearn.course.CourseRepository;
 import io.github.sourav108.texttolearn.course.CourseRepository.OutlinedCourse;
 import io.github.sourav108.texttolearn.course.CourseRepository.QueuedLesson;
-import io.github.sourav108.texttolearn.event.EventFactory;
-import io.github.sourav108.texttolearn.event.Topics;
 import io.github.sourav108.texttolearn.generation.GenerationProperties;
 import io.github.sourav108.texttolearn.job.JobRepository;
-import io.github.sourav108.texttolearn.outbox.OutboxRepository;
+import io.github.sourav108.texttolearn.lesson.LessonTasks;
 import io.github.sourav108.texttolearn.sse.JobEvent;
 import io.github.sourav108.texttolearn.sse.JobEventBus;
 import java.util.UUID;
@@ -16,7 +14,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Applies a validated {@code course.outlined} event. Everything happens in one transaction:
@@ -38,22 +35,19 @@ public class CourseOutlinedService {
 
   private final JobRepository jobs;
   private final CourseRepository courses;
-  private final OutboxRepository outbox;
-  private final EventFactory events;
+  private final LessonTasks lessonTasks;
   private final GenerationProperties generation;
   private final JobEventBus bus;
 
   public CourseOutlinedService(
       JobRepository jobs,
       CourseRepository courses,
-      OutboxRepository outbox,
-      EventFactory events,
+      LessonTasks lessonTasks,
       GenerationProperties generation,
       JobEventBus bus) {
     this.jobs = jobs;
     this.courses = courses;
-    this.outbox = outbox;
-    this.events = events;
+    this.lessonTasks = lessonTasks;
     this.generation = generation;
     this.bus = bus;
   }
@@ -96,18 +90,20 @@ public class CourseOutlinedService {
     bus.publishAfterCommit(new JobEvent.StatusChanged(jobId));
     OutlinedCourse saved = courses.saveOutline(courseId, outline);
     for (QueuedLesson lesson : saved.lessons()) {
-      EventFactory.Envelope env = events.envelope(Topics.LESSON_REQUESTED, jobId, courseId, 1);
-      ObjectNode p = env.payload();
-      p.put("lessonId", lesson.id().toString());
-      p.put("courseTitle", saved.title());
-      p.put("moduleTitle", lesson.moduleTitle());
-      lesson.moduleObjectives().forEach(p.putArray("moduleObjectives")::add);
-      p.put("lessonTitle", lesson.title());
-      lesson.siblingTitles().forEach(p.putArray("siblingLessonTitles")::add);
-      p.put("promptVersion", saved.promptVersion());
-      p.put("isRegeneration", false);
-      p.put("revision", 0);
-      outbox.enqueue(Topics.LESSON_REQUESTED, lesson.id().toString(), env.event());
+      // Attempt 1: saveOutline inserts each lesson QUEUED with attempts = 1.
+      lessonTasks.enqueue(
+          jobId,
+          courseId,
+          new LessonTasks.Task(
+              lesson.id(),
+              0,
+              saved.title(),
+              saved.promptVersion(),
+              lesson.moduleTitle(),
+              lesson.moduleObjectives(),
+              lesson.title(),
+              lesson.siblingTitles()),
+          1);
     }
     log.info(
         "course outlined job={} course={} lessons={} (lesson.requested queued)",

@@ -36,12 +36,20 @@ public class KafkaTestClient {
 
   /** Sends one record and returns where it landed. */
   public RecordMetadata produce(String topic, String key, String value) {
+    return produce(topic, key, value, Map.of());
+  }
+
+  /** Sends one record with headers and returns where it landed. */
+  public RecordMetadata produce(
+      String topic, String key, String value, Map<String, String> headers) {
     Properties p = new Properties();
     p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap);
     p.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
     p.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
     try (KafkaProducer<String, String> producer = new KafkaProducer<>(p)) {
-      return producer.send(new ProducerRecord<>(topic, key, value)).get(10, TimeUnit.SECONDS);
+      ProducerRecord<String, String> record = new ProducerRecord<>(topic, key, value);
+      headers.forEach((k, v) -> record.headers().add(k, v.getBytes(StandardCharsets.UTF_8)));
+      return producer.send(record).get(10, TimeUnit.SECONDS);
     } catch (Exception e) {
       throw new IllegalStateException("produce to " + topic, e);
     }
