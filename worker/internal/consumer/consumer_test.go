@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,9 +57,14 @@ func newCluster(t *testing.T) string {
 // start creates a consumer and runs it until the test ends.
 func start(t *testing.T, broker string, gen Generator, concurrency int) *Consumer {
 	t.Helper()
+	return startWith(t, broker, gen, concurrency, nil)
+}
+
+func startWith(t *testing.T, broker string, gen Generator, concurrency int, m DLQMetrics) *Consumer {
+	t.Helper()
 	c, err := New(Config{
 		Brokers: []string{broker}, Group: group, Concurrency: concurrency, TaskTimeout: 10 * time.Second,
-		Provider: "fake", WorkerVersion: "test",
+		Provider: "fake", WorkerVersion: "test", Metrics: m,
 	}, contractSet(t), gen, quiet)
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +80,54 @@ func start(t *testing.T, broker string, gen Generator, concurrency int) *Consume
 		c.Close()
 	})
 	return c
+}
+
+// fastRetry is three attempts with millisecond pauses.
+var fastRetry = generate.WithRetry(generate.RetryPolicy{MaxAttempts: 3, BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond})
+
+type dlqCount struct {
+	mu sync.Mutex
+	n  map[string]int
+}
+
+func (d *dlqCount) DeadLettered(topic, class string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.n == nil {
+		d.n = map[string]int{}
+	}
+	d.n[topic+"/"+class]++
+}
+
+func (d *dlqCount) get(key string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.n[key]
+}
+
+// assertDLQCopy checks that dead is task's DLQ copy, after attempts attempts
+// that failed with class.
+func assertDLQCopy(t *testing.T, dead, task *kgo.Record, class string, attempts int) {
+	t.Helper()
+	if string(dead.Value) != string(task.Value) || string(dead.Key) != string(task.Key) {
+		t.Fatalf("DLQ record is not a copy of the task: key %q", dead.Key)
+	}
+	want := map[string]string{
+		"error_class": class, "attempts": strconv.Itoa(attempts), "provider": "fake", "worker_version": "test",
+		"source_topic": task.Topic, "source_partition": strconv.Itoa(int(task.Partition)),
+		"source_offset": strconv.FormatInt(task.Offset, 10),
+	}
+	for k, v := range want {
+		if got := header(dead, k); got != v {
+			t.Errorf("header %s = %q, want %q", k, got, v)
+		}
+	}
+	if header(dead, "error_message") == "" {
+		t.Error("no error_message")
+	}
+	if _, err := time.Parse(time.RFC3339Nano, header(dead, "first_failed_at")); err != nil {
+		t.Errorf("first_failed_at: %v", err)
+	}
 }
 
 func awaitReady(t *testing.T, c *Consumer) {
@@ -175,15 +229,6 @@ func await(t *testing.T, broker, topic string, match func(*kgo.Record) bool) *kg
 	}
 }
 
-func header(r *kgo.Record, key string) string {
-	for _, h := range r.Headers {
-		if h.Key == key {
-			return string(h.Value)
-		}
-	}
-	return ""
-}
-
 // awaitCommitted waits until the group's committed offset is past r.
 func awaitCommitted(t *testing.T, broker string, r *kgo.Record) {
 	t.Helper()
@@ -258,10 +303,10 @@ func TestCourseRequestedProducesAValidCourseOutlinedAndCommits(t *testing.T) {
 	awaitCommitted(t, broker, sent)
 }
 
-func TestAProviderFailurePublishesFailedWithUsage(t *testing.T) {
+func TestAProviderFailureIsRetriedThenPublishedAsFailedAndDeadLettered(t *testing.T) {
 	broker := newCluster(t)
 	set := contractSet(t)
-	c := start(t, broker, generate.New(fake.New(fake.Config{FailureRate: 1}), set), 1)
+	c := start(t, broker, generate.New(fake.New(fake.Config{FailureRate: 1}), set, fastRetry), 1)
 	awaitReady(t, c)
 
 	value, _, courseID := requested(t)
@@ -279,9 +324,11 @@ func TestAProviderFailurePublishesFailedWithUsage(t *testing.T) {
 		} `json:"payload"`
 	}
 	_ = json.Unmarshal(out.Value, &ev)
-	if ev.Payload.Status != "FAILED" || ev.Payload.Error.Class == "" || len(ev.Payload.Usage.Calls) != 1 {
+	if ev.Payload.Status != "FAILED" || ev.Payload.Error.Class != generate.ClassProviderError || len(ev.Payload.Usage.Calls) != 3 {
 		t.Fatalf("payload %+v", ev.Payload)
 	}
+	dead := await(t, broker, events.DLQ(events.TopicCourseRequested), func(r *kgo.Record) bool { return string(r.Key) == courseID })
+	assertDLQCopy(t, dead, sent, generate.ClassProviderError, 3)
 	awaitCommitted(t, broker, sent)
 }
 
@@ -392,10 +439,11 @@ func TestLessonRequestedProducesAValidLessonCompletedKeyedByCourseAndCommits(t *
 	awaitCommitted(t, broker, sent)
 }
 
-func TestALessonFailurePublishesFailedWithUsage(t *testing.T) {
+func TestALessonThatStaysInvalidAfterRepairAndRetriesIsFailedAndDeadLettered(t *testing.T) {
 	broker := newCluster(t)
 	set := contractSet(t)
-	c := start(t, broker, generate.New(fake.New(fake.Config{InvalidJSONRate: 1}), set), 1)
+	m := &dlqCount{}
+	c := startWith(t, broker, generate.New(fake.New(fake.Config{InvalidJSONRate: 1}), set, fastRetry), 1, m)
 	awaitReady(t, c)
 
 	value, _, courseID, lessonID := lessonRequested(t)
@@ -416,11 +464,69 @@ func TestALessonFailurePublishesFailedWithUsage(t *testing.T) {
 	}
 	_ = json.Unmarshal(out.Value, &ev)
 	p := ev.Payload
-	if p.LessonID != lessonID || p.Status != "FAILED" || p.Content != nil || p.Error.Class != generate.ClassInvalidSyntax ||
-		len(p.Usage.Calls) != 1 || p.Usage.Calls[0].Outcome != llm.OutcomeInvalidSyntax {
+	if p.LessonID != lessonID || p.Status != "FAILED" || p.Content != nil || p.Error.Class != generate.ClassInvalidSyntax {
 		t.Fatalf("payload %+v", p)
 	}
+	// Three attempts, each a lesson call and a repair call, all invalid.
+	if len(p.Usage.Calls) != 6 {
+		t.Fatalf("calls %+v", p.Usage.Calls)
+	}
+	for i, call := range p.Usage.Calls {
+		want := llm.PurposeLesson
+		if i%2 == 1 {
+			want = llm.PurposeRepair
+		}
+		if call.Purpose != want || call.Outcome != llm.OutcomeInvalidSyntax {
+			t.Fatalf("call %d: %+v", i, call)
+		}
+	}
+	dead := await(t, broker, events.DLQ(events.TopicLessonRequested), func(r *kgo.Record) bool { return string(r.Key) == lessonID })
+	assertDLQCopy(t, dead, sent, generate.ClassInvalidSyntax, 3)
 	awaitCommitted(t, broker, sent)
+	if n := m.get("lesson.requested.dlq/INVALID_SYNTAX"); n != 1 {
+		t.Fatalf("DLQ metric %d", n)
+	}
+}
+
+// A task that succeeds after a retry publishes its result and nothing on the DLQ.
+func TestALessonThatSucceedsOnARetryIsNotDeadLettered(t *testing.T) {
+	broker := newCluster(t)
+	set := contractSet(t)
+	m := &dlqCount{}
+	// Seed 3, 50% failures: find a lesson whose first try fails and second succeeds.
+	p := fake.New(fake.Config{Seed: 3, FailureRate: 0.5})
+	c := startWith(t, broker, generate.New(p, set, fastRetry), 1, m)
+	awaitReady(t, c)
+
+	var value []byte
+	var courseID, lessonID string
+	for range 50 {
+		value, _, courseID, lessonID = lessonRequested(t)
+		req := llm.LessonRequest{LessonID: lessonID, PromptVersion: 1, Attempt: llm.Attempt{Delivery: 1, Try: 1}}
+		if _, err := p.GenerateLesson(context.Background(), req); err == nil {
+			continue
+		}
+		req.Attempt.Try = 2
+		if _, err := p.GenerateLesson(context.Background(), req); err == nil {
+			break
+		}
+	}
+	sent := produceTo(t, client(t, broker), events.TopicLessonRequested, lessonID, value)
+	out := await(t, broker, events.TopicLessonCompleted, func(r *kgo.Record) bool { return string(r.Key) == courseID })
+	var ev struct {
+		Payload struct {
+			Status string         `json:"status"`
+			Usage  generate.Usage `json:"usage"`
+		} `json:"payload"`
+	}
+	_ = json.Unmarshal(out.Value, &ev)
+	if ev.Payload.Status != "SUCCEEDED" || len(ev.Payload.Usage.Calls) != 2 || ev.Payload.Usage.Calls[0].Outcome != llm.OutcomeError {
+		t.Fatalf("payload %+v", ev.Payload)
+	}
+	awaitCommitted(t, broker, sent)
+	if len(m.n) != 0 {
+		t.Fatalf("dead-lettered: %v", m.n)
+	}
 }
 
 func TestAnInvalidLessonRequestedGoesToItsDlqWithoutAnLLMCall(t *testing.T) {

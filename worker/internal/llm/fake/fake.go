@@ -12,7 +12,6 @@ import (
 	"math/rand/v2"
 	"time"
 
-	"github.com/Sourav108/text-to-learn/worker/internal/contracts"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm/prompt"
 )
@@ -48,38 +47,47 @@ func (p *Provider) Name() string { return Name }
 
 // GenerateOutline implements llm.Provider.
 func (p *Provider) GenerateOutline(ctx context.Context, req llm.OutlineRequest) (llm.Result, error) {
-	key := fmt.Sprintf("outline|%s|%d", req.TopicNorm, req.PromptVersion)
-	return p.call(ctx, llm.PurposeOutline, key, prompt.Outline(req), func(r *rand.Rand) any {
+	return p.call(ctx, llm.PurposeOutline, outlineKey(req), prompt.Outline(req), func(r *rand.Rand) any {
 		return outline(r, req)
 	})
 }
 
 // GenerateLesson implements llm.Provider.
 func (p *Provider) GenerateLesson(ctx context.Context, req llm.LessonRequest) (llm.Result, error) {
-	key := fmt.Sprintf("lesson|%s|%d|%d", req.LessonID, req.Revision, req.PromptVersion)
-	return p.call(ctx, llm.PurposeLesson, key, prompt.Lesson(req), func(r *rand.Rand) any {
+	return p.call(ctx, llm.PurposeLesson, lessonKey(req), prompt.Lesson(req), func(r *rand.Rand) any {
 		return lesson(r, req.LessonTitle)
 	})
 }
 
+// The keys include the attempt, so each try rolls its own failure and
+// invalid-JSON dice (a retry can succeed), while a redelivered record (same
+// attempt) gives the same result.
+func outlineKey(req llm.OutlineRequest) string {
+	return fmt.Sprintf("outline|%s|%d|%d|%d", req.TopicNorm, req.PromptVersion, req.Attempt.Delivery, req.Attempt.Try)
+}
+
+func lessonKey(req llm.LessonRequest) string {
+	return fmt.Sprintf("lesson|%s|%d|%d|%d|%d", req.LessonID, req.Revision, req.PromptVersion, req.Attempt.Delivery, req.Attempt.Try)
+}
+
 // Repair implements llm.Provider: it returns a freshly built valid document
-// for the contract (subject to the same failure and invalid-JSON rates).
+// for the original request (subject to the same failure and invalid-JSON
+// rates, rolled separately from the call it repairs).
 func (p *Provider) Repair(ctx context.Context, req llm.RepairRequest) (llm.Result, error) {
-	key := "repair|" + req.Key
-	return p.call(ctx, llm.PurposeRepair, key, prompt.Repair(req), func(r *rand.Rand) any {
-		if req.Contract == contracts.CourseOutline {
-			return outline(r, llm.OutlineRequest{Topic: "repaired course", Constraints: llm.Constraints{
-				Modules: llm.Range{Min: 3, Max: 3}, LessonsPerModule: llm.Range{Min: 3, Max: 3}}})
-		}
-		var orig struct {
-			Title string `json:"title"`
-		}
-		_ = json.Unmarshal(req.Original, &orig)
-		if orig.Title == "" {
-			orig.Title = "Repaired lesson"
-		}
-		return lesson(r, orig.Title)
-	})
+	switch {
+	case req.Lesson != nil:
+		lr := *req.Lesson
+		return p.call(ctx, llm.PurposeRepair, "repair|"+lessonKey(lr), prompt.Repair(req), func(r *rand.Rand) any {
+			return lesson(r, lr.LessonTitle)
+		})
+	case req.Outline != nil:
+		or := *req.Outline
+		return p.call(ctx, llm.PurposeRepair, "repair|"+outlineKey(or), prompt.Repair(req), func(r *rand.Rand) any {
+			return outline(r, or)
+		})
+	default:
+		return llm.Result{}, fmt.Errorf("fake: repair of %s needs the original request", req.Contract)
+	}
 }
 
 func (p *Provider) call(ctx context.Context, purpose llm.Purpose, key, promptText string, build func(*rand.Rand) any) (llm.Result, error) {

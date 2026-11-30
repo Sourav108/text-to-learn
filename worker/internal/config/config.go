@@ -46,6 +46,13 @@ type Config struct {
 	// WorkerVersion is reported in DLQ headers.
 	WorkerVersion string
 
+	// MaxAttempts bounds one task's attempts (each a generate call plus at
+	// most one repair); retries wait RetryBaseDelay, doubling up to
+	// RetryMaxDelay, with full jitter. GENERATE_TIMEOUT bounds them all.
+	MaxAttempts    int
+	RetryBaseDelay time.Duration
+	RetryMaxDelay  time.Duration
+
 	FakeSeed            uint64
 	FakeLatency         time.Duration
 	FakeJitter          time.Duration
@@ -70,6 +77,10 @@ func Load(getenv func(string) string) (Config, error) {
 		KafkaGroup:    r.str("KAFKA_GROUP", "ttl-worker"),
 		WorkerVersion: r.str("WORKER_VERSION", "dev"),
 
+		MaxAttempts:    r.integer("MAX_ATTEMPTS", 3),
+		RetryBaseDelay: r.duration("RETRY_BASE_DELAY", 2*time.Second),
+		RetryMaxDelay:  r.duration("RETRY_MAX_DELAY", 8*time.Second),
+
 		FakeSeed:            uint64(r.integer("FAKE_SEED", 1)), //nolint:gosec // validated non-negative below
 		FakeLatency:         r.duration("FAKE_LATENCY", 200*time.Millisecond),
 		FakeJitter:          r.duration("FAKE_LATENCY_JITTER", 0),
@@ -88,6 +99,12 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if c.FakeLatency < 0 || c.FakeJitter < 0 {
 		r.errs = append(r.errs, errors.New("FAKE_LATENCY and FAKE_LATENCY_JITTER must be >= 0"))
+	}
+	if c.MaxAttempts < 1 || c.MaxAttempts > 10 {
+		r.errs = append(r.errs, errors.New("MAX_ATTEMPTS must be between 1 and 10"))
+	}
+	if c.RetryBaseDelay < 0 || c.RetryMaxDelay < c.RetryBaseDelay {
+		r.errs = append(r.errs, errors.New("RETRY_BASE_DELAY must be >= 0 and RETRY_MAX_DELAY >= RETRY_BASE_DELAY"))
 	}
 	if len(c.KafkaBrokers) == 0 {
 		r.errs = append(r.errs, errors.New("KAFKA_BROKERS must list at least one broker"))

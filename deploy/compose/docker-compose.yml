@@ -169,11 +169,18 @@ services:
       # GEMINI_API_KEY in deploy/compose/.env (git-ignored). GEMINI_MODEL is optional:
       # empty means gemini-flash-lite-latest (the free tier's highest limits).
       # Real providers always consume one record at a time (CONSUMER_CONCURRENCY=1) until
-      # the Milestone 3 rate limiter; the fake provider defaults to 12 partitions at once.
+      # the rate limiter; the fake provider defaults to 12 partitions at once.
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-}
       FAKE_LATENCY: ${FAKE_LATENCY:-200ms}
+      # Fault injection (0..1): provider failures, and truncated JSON (which triggers repair).
+      FAKE_FAILURE_RATE: ${FAKE_FAILURE_RATE:-}
+      FAKE_INVALID_JSON_RATE: ${FAKE_INVALID_JSON_RATE:-}
+      # Retries per task (empty = 3, with 2s/4s/8s backoff and full jitter).
+      MAX_ATTEMPTS: ${MAX_ATTEMPTS:-}
+      RETRY_BASE_DELAY: ${RETRY_BASE_DELAY:-}
+      RETRY_MAX_DELAY: ${RETRY_MAX_DELAY:-}
       KAFKA_BROKERS: kafka:19092
       CONSUMER_CONCURRENCY: ${CONSUMER_CONCURRENCY:-}
     depends_on:

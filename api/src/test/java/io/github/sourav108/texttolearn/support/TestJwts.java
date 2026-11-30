@@ -11,6 +11,7 @@ import com.nimbusds.jwt.SignedJWT;
 import java.security.interfaces.RSAPublicKey;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 
 /**
  * Mints RS256 tokens with a key pair generated once per test JVM. The test profile's JwtDecoder
@@ -39,6 +40,12 @@ public final class TestJwts {
     return mint(subject, ISSUER, AUDIENCE, Instant.now().plusSeconds(600), true);
   }
 
+  /** A valid token whose {@code permissions} claim (Auth0 RBAC) lists {@code permissions}. */
+  public static String withPermissions(String subject, String... permissions) {
+    return mint(
+        subject, ISSUER, AUDIENCE, Instant.now().plusSeconds(600), true, List.of(permissions));
+  }
+
   public static String withAudience(String subject, String audience) {
     return mint(subject, ISSUER, audience, Instant.now().plusSeconds(600), true);
   }
@@ -58,15 +65,28 @@ public final class TestJwts {
 
   private static String mint(
       String subject, String issuer, String audience, Instant expiresAt, boolean trusted) {
+    return mint(subject, issuer, audience, expiresAt, trusted, null);
+  }
+
+  private static String mint(
+      String subject,
+      String issuer,
+      String audience,
+      Instant expiresAt,
+      boolean trusted,
+      List<String> permissions) {
     RSAKey key = trusted ? TRUSTED : UNTRUSTED;
-    JWTClaimsSet claims =
+    JWTClaimsSet.Builder builder =
         new JWTClaimsSet.Builder()
             .subject(subject)
             .issuer(issuer)
             .audience(audience)
             .issueTime(Date.from(Instant.now().minusSeconds(900)))
-            .expirationTime(Date.from(expiresAt))
-            .build();
+            .expirationTime(Date.from(expiresAt));
+    if (permissions != null) {
+      builder.claim("permissions", permissions);
+    }
+    JWTClaimsSet claims = builder.build();
     SignedJWT jwt =
         new SignedJWT(
             new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.getKeyID()).build(), claims);

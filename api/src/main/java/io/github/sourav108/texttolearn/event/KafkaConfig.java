@@ -2,6 +2,7 @@ package io.github.sourav108.texttolearn.event;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeaders;
@@ -23,7 +24,9 @@ import org.springframework.util.backoff.ExponentialBackOff;
  * </ul>
  *
  * DLQ records carry the PLAN.md headers {@code error_class}, {@code error_message}, {@code
- * attempts} and {@code first_failed_at}, alongside Spring's own {@code kafka_dlt-*} headers.
+ * attempts} and {@code first_failed_at}, plus the same provenance headers as the worker's DLQ
+ * records ({@code source_topic}, {@code source_partition}, {@code source_offset}), so replay reads
+ * one set of headers from every DLQ. Spring's own {@code kafka_dlt-*} headers are kept as well.
  */
 @Configuration(proxyBeanMethods = false)
 public class KafkaConfig {
@@ -38,7 +41,7 @@ public class KafkaConfig {
             template,
             // Partition -1: the producer picks it (DLQ topics have one partition).
             (record, ex) -> new TopicPartition(Topics.dlq(record.topic()), -1));
-    recoverer.setHeadersFunction((record, ex) -> dlqHeaders(ex));
+    recoverer.setHeadersFunction((record, ex) -> dlqHeaders(record, ex));
 
     ExponentialBackOff backOff = new ExponentialBackOff(500, 2.0);
     backOff.setMaxAttempts(MAX_ATTEMPTS - 1);
@@ -47,7 +50,7 @@ public class KafkaConfig {
     return handler;
   }
 
-  private static Headers dlqHeaders(Exception ex) {
+  private static Headers dlqHeaders(ConsumerRecord<?, ?> record, Exception ex) {
     InvalidEventException invalid = find(ex, InvalidEventException.class);
     Throwable cause = invalid != null ? invalid : rootCause(ex);
     String errorClass = invalid != null ? invalid.errorClass() : "PROCESSING_ERROR";
@@ -61,6 +64,9 @@ public class KafkaConfig {
     headers.add("attempts", bytes(String.valueOf(invalid != null ? 1 : MAX_ATTEMPTS)));
     headers.add("first_failed_at", bytes(Instant.now().toString()));
     headers.add("consumer", bytes("api"));
+    headers.add("source_topic", bytes(record.topic()));
+    headers.add("source_partition", bytes(String.valueOf(record.partition())));
+    headers.add("source_offset", bytes(String.valueOf(record.offset())));
     return headers;
   }
 

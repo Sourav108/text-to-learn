@@ -113,8 +113,8 @@ public class JobRepository {
 
   /**
    * QUEUED, OUTLINING or GENERATING → FAILED if the job has made no progress for {@code maxAge}:
-   * nothing since pickup (QUEUED → OUTLINING), the outline (→ GENERATING) or the last lesson result
-   * for that long, or, for a job still QUEUED, created that long ago.
+   * nothing since relay publish (QUEUED → OUTLINING), the outline (→ GENERATING) or the last lesson
+   * result for that long, or, for a job still QUEUED, created that long ago.
    *
    * @return the job's course if this call failed it
    */

@@ -65,9 +65,22 @@ ttl:
     retention: P7D          # published rows are deleted after this
     cleanup-interval: PT1H
   jobs:
-    # A running job with no progress for this long (no lesson result; before the first result,
-    # since creation) is failed when next read: the stuck-job bound until the Milestone 3 sweeper.
+    # A running job with no progress for this long (since relay publish, the outline or the last
+    # lesson result; while QUEUED, since creation) is failed when next read.
     max-age: ${TTL_JOB_MAX_AGE:PT1H}
+  sweeper:
+    interval: ${TTL_SWEEPER_INTERVAL:PT60S}
+    # A QUEUED lesson with no result for this long is re-enqueued, until it has had max-attempts
+    # deliveries; then it is FAILED (TIMED_OUT). Measured from when it was (re-)enqueued, not from
+    # when a worker took it: keep it above the longest expected Kafka backlog (see PLAN.md).
+    queued-timeout: ${TTL_SWEEPER_QUEUED_TIMEOUT:PT10M}
+    # Also bounds DLQ replay: an event is not replayed once it has had this many deliveries.
+    max-attempts: ${TTL_SWEEPER_MAX_ATTEMPTS:3}
+    batch-size: 100
+  dlq:
+    replay:
+      # Most DLQ records one POST /admin/dlq/replay call reports (and replays).
+      max-records: 500
   sse:
     keep-alive: PT15S   # ': ping' after this much idle time (Cloudflare's idle timeout is longer)
     timeout: PT30M      # longest a stream stays open; the client reconnects and gets a snapshot

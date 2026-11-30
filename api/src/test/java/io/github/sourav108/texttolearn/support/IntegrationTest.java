@@ -18,7 +18,12 @@ import org.springframework.test.context.ActiveProfiles;
 @Retention(RetentionPolicy.RUNTIME)
 @SpringBootTest(
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-    properties = {"ttl.outbox.poll-interval=PT0.05S", "ttl.sse.keep-alive=PT0.5S"})
+    properties = {
+      "ttl.outbox.poll-interval=PT0.05S",
+      "ttl.sse.keep-alive=PT0.5S",
+      // Tests call LessonSweeper.sweep() themselves, after ageing the lessons they sweep.
+      "ttl.sweeper.interval=PT1H"
+    })
 @ActiveProfiles("test")
 @Import({
   TestcontainersConfig.class,

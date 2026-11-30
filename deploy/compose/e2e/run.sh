@@ -146,6 +146,16 @@ grep '"outline generated"' <<<"$logs" | grep -qF "\"jobId\":\"$job_id\"" \
 generated=$(grep '"lesson generated"' <<<"$logs" | grep -cF "\"jobId\":\"$job_id\"" || true)
 (( generated >= total )) || fail "worker logged $generated 'lesson generated' for job $job_id, want $total"
 
+if [[ "${FAKE_FAILURE_RATE:-0}" != 0 || "${FAKE_INVALID_JSON_RATE:-0}" != 0 ]]; then
+  step "fault injection (failure ${FAKE_FAILURE_RATE:-0}, invalid JSON ${FAKE_INVALID_JSON_RATE:-0}): retried and repaired, still COMPLETED"
+  # No retry and no repair at all would need a clean first try (0.8 x 0.7 = 0.56) for every one
+  # of the course's ~16 tasks: about 1 in 10^4.
+  metrics=$(curl -fsS http://localhost:8081/metrics)
+  grep -E '^ttl_worker_(retries|repairs)_total' <<<"$metrics" || true
+  grep -qE '^ttl_worker_(retries|repairs)_total' <<<"$metrics" \
+    || fail "faults were injected but the worker reports no retries or repairs"
+fi
+
 step "GET /lessons/{id}: every lesson is served with contract-valid content"
 i=0
 for lesson_id in $(jq -r '.modules[].lessons[].id' "$OUT/course.json"); do

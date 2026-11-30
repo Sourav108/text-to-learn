@@ -73,7 +73,7 @@ class StaleJobIT {
     Await.until("job OUTLINING", () -> "OUTLINING".equals(stored("jobs", jobId)));
   }
 
-  /** A job that was picked up and has made no progress since: creation and progress both aged. */
+  /** A job the relay published that has made no progress since: creation and progress both aged. */
   private void stalled(Duration by) {
     if (!"GENERATING".equals(stored("jobs", jobId))) {
       pickedUp();
@@ -98,7 +98,7 @@ class StaleJobIT {
   }
 
   @Test
-  void aJobInOutliningWhosePickupWasLongerAgoThanTheMaxAgeIsFailedWhenRead() {
+  void aJobInOutliningPublishedLongerAgoThanTheMaxAgeIsFailedWhenRead() {
     stalled(props.maxAge().plusMinutes(1));
     assertThat(stored("jobs", jobId)).isEqualTo("OUTLINING");
 
@@ -167,7 +167,7 @@ class StaleJobIT {
     pickedUp();
     // Created long ago (e.g. it waited for the relay), but handed to Kafka just now.
     age(props.maxAge().multipliedBy(3));
-    assertThat(progressedInTheLastMinute()).as("pickup starts the clock").isTrue();
+    assertThat(progressedInTheLastMinute()).as("relay publish starts the clock").isTrue();
 
     assertThat(api.body(api.get("/jobs/" + jobId, alice)).get("status").asString())
         .isEqualTo("OUTLINING");
@@ -177,9 +177,9 @@ class StaleJobIT {
 
   @Test
   void aJobStillQueuedCreatedLongerAgoThanTheMaxAgeIsTimedOutFromCreationAsBefore() {
-    // The relay publishes at once here, so put the job back to how it is before pickup: a job
-    // whose course.requested has not been published yet (the outbox row stays published, so the
-    // relay does not touch it again).
+    // The relay publishes at once here, so put the job back to how it is before relay publish:
+    // a job whose course.requested has not been published yet (the outbox row stays published,
+    // so the relay does not touch it again).
     pickedUp();
     jdbc.sql("UPDATE jobs SET status = 'QUEUED', last_progress_at = NULL WHERE id = :id")
         .param("id", UUID.fromString(jobId))
