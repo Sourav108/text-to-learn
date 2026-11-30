@@ -55,6 +55,7 @@ class VideoLookupIT {
 
   @AfterEach
   void clearQuota() {
+    youTube.exhaustQuota();
     videos.clearQuotaBlock();
   }
 
@@ -165,16 +166,16 @@ class VideoLookupIT {
         "three searches", () -> youTube.count(a) + youTube.count(b) + youTube.count(c) == 3);
     Await.until("cached", () -> !course(s).at("/modules/2/videos").isEmpty());
 
-    double cachedBefore = lookups("cached");
     // The same course.outlined again (a redelivery): ignored, and the lookup finds the cache.
     kafka.produce(
         Topics.COURSE_OUTLINED, s.courseId().toString(), json.writeValueAsString(s.outlined()));
     // Another course whose modules ask for the same videos.
     Started other = outline(c, b, a);
     awaitFannedOut(other);
-    // Both lookups ran (3 cache hits each) before the counts below are read.
-    Await.until("both lookups ran", () -> lookups("cached") >= cachedBefore + 6);
     assertThat(course(other).at("/modules/0/videos").size()).isEqualTo(2);
+    // Run both lookups here too, so the counts below follow them whatever the async ones did.
+    videos.resolve(s.courseId());
+    videos.resolve(other.courseId());
 
     assertThat(youTube.count(a)).isEqualTo(1);
     assertThat(youTube.count(b)).isEqualTo(1);
@@ -214,11 +215,13 @@ class VideoLookupIT {
           .startsWith("https://www.youtube.com/results?search_query=");
     }
 
-    // Once the quota resets, searches resume.
+    // Once the quota resets, reading the course catches up on the modules it missed.
+    youTube.resetQuota();
     videos.clearQuotaBlock();
-    Started after = outline("after reset one " + tag, "after reset two " + tag, later1);
-    Await.until("videos after the reset", () -> !course(after).at("/modules/2/videos").isEmpty());
+    Await.until("videos after the reset", () -> !course(s).at("/modules/2/videos").isEmpty());
     assertThat(youTube.count(later1)).isEqualTo(1);
+    assertThat(youTube.count(later2)).isEqualTo(1);
+    assertThat(youTube.count(exhausted)).isEqualTo(2);
   }
 
   @Test
@@ -231,6 +234,12 @@ class VideoLookupIT {
     assertThat(cacheRows(List.of(broken))).isZero();
     assertThat(course(s).at("/modules/0/videos").isEmpty()).isTrue();
 
+    // Reads do not hammer a failing query: it waits out the error backoff.
+    course(s);
+    videos.resolve(s.courseId());
+    assertThat(youTube.count(broken)).isEqualTo(1);
+
+    videos.clearQuotaBlock(); // also clears error backoffs
     videos.resolve(s.courseId());
     assertThat(youTube.count(broken)).isEqualTo(2);
   }

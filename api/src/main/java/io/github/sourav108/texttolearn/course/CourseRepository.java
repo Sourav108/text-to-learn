@@ -291,6 +291,13 @@ public class CourseRepository {
             .list();
     Map<String, List<Video>> cached =
         videos.cached(modules.stream().map(CourseView.ModuleView::videoQuery).toList());
+    // A lookup lost to a restart (it is fire-and-forget) catches up when the course is read.
+    if (modules.stream()
+        .anyMatch(m ->
+            m.videoQuery() != null
+                && !cached.containsKey(VideoQueries.normalize(m.videoQuery())))) {
+      videos.resolveLater(courseId);
+    }
     modules =
         modules.stream()
             .map(m ->

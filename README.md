@@ -177,8 +177,9 @@ Each module's outline carries a `videoQuery`. After the API applies a `course.ou
 
 - **Key:** `YOUTUBE_API_KEY`, read by the API only and sent in the `x-goog-api-key` header (never in a URL, log or response). The web client never sees it: it only gets the cached results. Empty (the default, and in CI) turns lookups off.
 - **Never fails a lesson.** Lookups run after fan-out has committed, so YouTube cannot block or fail generation. A module with nothing cached (lookups off, still pending, an error, or quota exhausted) has `videos: []` and a `videoSearchUrl`, which the UI shows as a "Find videos" link.
-- **Quota:** the free 10,000 units/day buys 100 searches. On `quotaExceeded` the API writes nothing and skips every search until the next midnight Pacific (YouTube's reset), so an exhausted day costs one failed call, not one per module. Other errors are logged and counted, and the query is tried again by the next course that needs it.
-- **Settings:** `YOUTUBE_BASE_URL`, and in `application.yml` `ttl.youtube.max-results` (3), `timeout` (5 s) and `cache-ttl` (30 days). Metric: `ttl.youtube.lookups{outcome}` (`searched`, `cached`, `quota_exceeded`, `skipped_quota`, `error`, `in_flight`).
+- **Quota:** the free 10,000 units/day buys 100 searches. On `quotaExceeded` the API writes nothing and skips every search until the next midnight Pacific (YouTube's reset), so an exhausted day costs one failed call per API replica (the block is in memory, so a restart costs one more), not one per module. Other errors are logged and counted, and that query is not tried again for 10 minutes.
+- **Catching up:** the lookup is fire-and-forget, so a restart mid-lookup, an error or an exhausted quota can leave modules without videos. Reading the course (`GET /courses/{id}`) starts a lookup for modules with nothing cached, bounded by the cache, the quota block, the error backoff and one search per query in flight.
+- **Settings:** `YOUTUBE_BASE_URL`, and in `application.yml` `ttl.youtube.max-results` (3), `timeout` (5 s) and `cache-ttl` (30 days). Metric: `ttl.youtube.lookups{outcome}` (`searched`, `cached`, `quota_exceeded`, `skipped_quota`, `skipped_error`, `error`, `in_flight`).
 
 ### 3. Run the worker
 

@@ -14,7 +14,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * decides the answer:
  *
  * <ul>
- *   <li>contains {@code quota-exhausted}: 403 with reason {@code quotaExceeded};
+ *   <li>contains {@code quota-exhausted}: 403 with reason {@code quotaExceeded}, until {@link
+ *       #resetQuota} (then a normal answer);
  *   <li>contains {@code server-error}: 500;
  *   <li>otherwise two videos whose titles carry HTML entities, as the real API returns them.
  * </ul>
@@ -26,6 +27,7 @@ public final class FakeYouTube implements AutoCloseable {
   public static final String KEY = "test-youtube-key-never-served";
 
   private final HttpServer server;
+  private volatile boolean quotaReset;
   private final List<String> queries = new CopyOnWriteArrayList<>();
   private final List<String> rawQueryStrings = new CopyOnWriteArrayList<>();
 
@@ -49,6 +51,15 @@ public final class FakeYouTube implements AutoCloseable {
     return List.copyOf(rawQueryStrings);
   }
 
+  /** YouTube's daily reset: {@code quota-exhausted} queries succeed until {@link #exhaustQuota}. */
+  public void resetQuota() {
+    quotaReset = true;
+  }
+
+  public void exhaustQuota() {
+    quotaReset = false;
+  }
+
   public long count(String q) {
     return queries.stream().filter(q::equals).count();
   }
@@ -65,7 +76,7 @@ public final class FakeYouTube implements AutoCloseable {
     queries.add(q);
     if (!KEY.equals(ex.getRequestHeaders().getFirst("x-goog-api-key"))) {
       respond(ex, 400, error(400, "keyInvalid"));
-    } else if (q.contains("quota-exhausted")) {
+    } else if (q.contains("quota-exhausted") && !quotaReset) {
       respond(ex, 403, error(403, "quotaExceeded"));
     } else if (q.contains("server-error")) {
       respond(ex, 500, error(500, "backendError"));

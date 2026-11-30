@@ -38,8 +38,12 @@ import tools.jackson.databind.json.JsonMapper;
  *   <li><b>Quota exhausted</b> ({@code quotaExceeded}): no row is written and every search is
  *       skipped until the next midnight Pacific, when YouTube's daily quota resets, so one
  *       exhausted day costs one failed call, not one per module.
- *   <li><b>Any other failure:</b> logged and counted; no row, so a later course with the same query
- *       searches again.
+ *   <li><b>Any other failure:</b> logged and counted; no row. The query is not tried again for 10
+ *       minutes on this replica, then the next lookup that needs it searches again.
+ *   <li><b>Catching up:</b> the lookup is fire-and-forget (the Kafka offset is committed before it
+ *       finishes), so a restart can lose it. Reading a course whose modules have nothing cached
+ *       starts a lookup again ({@link #resolveLater}), bounded by the cache, the quota block, the
+ *       error backoff and the in-flight set; so does a later course with the same queries.
  *   <li><b>Duplicates:</b> the cache is read first, and a query already being searched on this
  *       replica is not searched twice at once, so a redelivered outline costs no quota.
  * </ul>
@@ -48,6 +52,10 @@ import tools.jackson.databind.json.JsonMapper;
 public class VideoService {
 
   private static final Logger log = LoggerFactory.getLogger(VideoService.class);
+
+  /** After a failed search (not quota), the query is not tried again for this long. */
+  private static final java.time.Duration ERROR_BACKOFF = java.time.Duration.ofMinutes(10);
+
   private static final ZoneId QUOTA_ZONE = ZoneId.of("America/Los_Angeles");
   private static final TypeReference<List<Video>> VIDEO_LIST = new TypeReference<>() {};
 
@@ -59,6 +67,7 @@ public class VideoService {
   private final MeterRegistry meters;
   private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
   private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
+  private final Map<String, Instant> failedAt = new ConcurrentHashMap<>();
   private final AtomicReference<Instant> quotaBlockedUntil = new AtomicReference<>(Instant.MIN);
 
   public VideoService(
@@ -121,11 +130,20 @@ public class VideoService {
       count("skipped_quota");
       return;
     }
+    if (clock.instant().isBefore(failedAt.getOrDefault(norm, Instant.MIN).plus(ERROR_BACKOFF))) {
+      count("skipped_error");
+      return;
+    }
     if (!inFlight.add(norm)) {
       count("in_flight");
       return;
     }
     try {
+      // Another lookup may have cached it between the check above and taking the in-flight slot.
+      if (isFresh(norm)) {
+        count("cached");
+        return;
+      }
       List<Video> videos = client.search(query);
       jdbc.sql(
               """
@@ -137,6 +155,7 @@ public class VideoService {
           .param("q", norm)
           .param("r", json.writeValueAsString(videos))
           .update();
+      failedAt.remove(norm);
       count("searched");
     } catch (YouTubeClient.QuotaExceededException e) {
       Instant until = nextQuotaReset();
@@ -147,6 +166,7 @@ public class VideoService {
           until);
       count("quota_exceeded");
     } catch (RuntimeException e) {
+      failedAt.put(norm, clock.instant());
       log.warn("YouTube search for module query failed: {}", e.getMessage());
       count("error");
     } finally {
@@ -194,9 +214,10 @@ public class VideoService {
     return cached(List.of(rawQuery)).getOrDefault(VideoQueries.normalize(rawQuery), List.of());
   }
 
-  /** Forgets a quota block (YouTube's reset, or tests). */
+  /** Forgets the quota block and error backoffs (YouTube's reset, or tests). */
   public void clearQuotaBlock() {
     quotaBlockedUntil.set(Instant.MIN);
+    failedAt.clear();
   }
 
   Instant nextQuotaReset() {

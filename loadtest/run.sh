@@ -35,7 +35,13 @@ worker_provider="${worker_provider:-fake}"
 [[ "$worker_provider" =~ ^(fake,?)+$ ]] || { echo "worker provider is '$worker_provider': load tests run against the fake provider only" >&2; exit 1; }
 
 echo "--- worker: provider $worker_provider; $(grep -E '^FAKE_' <<<"$worker_env" | tr '\n' ' ')"
-echo "--- minting $USERS user tokens (valid 10 minutes) and an admin token"
+# Tokens must outlive the whole run (minting, ramp, HOLD, ramp-down, the cost report): 2 hours,
+# and HOLD is capped below that, so a long run cannot turn into 401s that look like a regression.
+[[ "${HOLD:-2m}" =~ ^[0-9]+[smh]$ ]] || { echo "HOLD='${HOLD:-}': use <n>s, <n>m or <n>h" >&2; exit 1; }
+hold_s=$(sed -E 's/^([0-9]+)s$/\1/; s/^([0-9]+)m$/\1*60/; s/^([0-9]+)h$/\1*3600/' <<<"${HOLD:-2m}" | bc 2>/dev/null || echo bad)
+[[ "$hold_s" =~ ^[0-9]+$ && "$hold_s" -le 6000 ]] || { echo "HOLD='${HOLD:-}': use <n>s, <n>m or <n>h, at most 100m" >&2; exit 1; }
+export E2E_TOKEN_TTL=7200
+echo "--- minting $USERS user tokens (valid 2 hours) and an admin token"
 run_id=$(date +%s)
 {
   printf '{"users":['
