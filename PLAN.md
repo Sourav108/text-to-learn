@@ -116,9 +116,10 @@ Providers accept only part of JSON Schema in structured-output mode. For example
 - `GET /jobs/{id}` returns job status as JSON. It is visible to the user who requested the job **and to every user enrolled in its course**, because deduplicated users are handed someone else's job ID. This is the polling fallback and is used by tests.
 - `GET /jobs/{id}/events` streams progress over SSE: a snapshot on connect, then deltas. Same visibility as `GET /jobs/{id}`. See [SSE](#sse).
 - `POST /jobs/{id}/cancel` cancels a non-terminal job.
-- `GET /courses` lists the caller's enrolled courses.
+- `GET /courses` lists the caller's enrolled courses, newest enrollment first (at most 200): id, `currentJobId`, topic, title, status and lesson counts. **Built in M6 part A**: listed here since the first plan, but M1–M4 shipped without it.
 - `GET /courses/{id}` (enrolled users only; others get `404`) returns the course **structure**: modules, lesson summaries (id, position, title, status) and `currentJobId`, the job this user should follow. It does **not** include lesson content: a full course could be about 600 KB.
 - `GET /lessons/{id}` (enrolled users only) serves one lesson's content.
+- `GET /jobs/{id}/calls` (M6 part A; same visibility as `GET /jobs/{id}`) returns the job's rows in `llm_calls` in recorded order (`eventId`, `seq`, `lessonId`, purpose, provider, model, outcome, latency, tokens; no cost) and `servedBy`, the provider and model that served each SUCCEEDED lesson. The UI's engineering panel derives retries, repairs, failovers and redeliveries from it. Calls arrive with a task's result, so a retry is visible only once its lesson has finished.
 - Errors are RFC 9457 problem details (`application/problem+json`).
 - `POST /lessons/{id}/regenerate` (header `Idempotency-Key`) is async and returns `202 { jobId }`.
 - `GET /lessons/{id}/pdf` exports the lesson as a PDF, generated on the server.
@@ -176,7 +177,7 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 
 ### DLQ
 - Topics: one `<topic>.dlq` per consumed topic: `course.requested.dlq` and `lesson.requested.dlq` (written by workers), and `course.outlined.dlq` and `lesson.completed.dlq` (written by the API). All have 30-day retention. Headers: `error_class`, `error_message`, `attempts`, `first_failed_at`, `worker_version`, `provider`, `traceparent`, and on **every** DLQ (worker and API) `source_topic`, `source_partition`, `source_offset`, so replay reads one header set.
-- On terminal failure the worker publishes to the DLQ **and** sends `lesson.completed` with `status=FAILED`, so the job can finish as `PARTIAL`. The UI shows "Regenerate" on failed lessons.
+- On terminal failure the worker publishes to the DLQ **and** sends `lesson.completed` with `status=FAILED`, so the job can finish as `PARTIAL`. The UI marks failed lessons; it shows "Regenerate" once `POST /lessons/{id}/regenerate` exists (not built: see M3's prerequisites).
 - A Grafana panel and alert fire when DLQ depth is above 0. Replay goes through `POST /admin/dlq/replay`.
 - **Replay must respect API-owned state**, so it is not a blind re-publish. One transaction per record: any state change, the outbox row, and a `dlq_replays` row (V5, keyed by DLQ topic/partition/offset) so a record is replayed at most once.
   - **Attempt bound:** a replayed record that fails again is dead-lettered at a new offset, so once-per-record alone would let a poisoned record loop DLQ → source → DLQ for as long as someone keeps replaying. `dlq_replays` also stores the envelope `eventId`, which every hop keeps; an event is replayed only while `1 + replays of that eventId` < `ttl.sweeper.max-attempts` (3). `course.requested` also stops at envelope `attempt` 3, and `lesson.requested` once `lessons.attempts` reaches 3 (the requeue is conditional on it, so sweeper and replay share one delivery budget). Refused records are reported as `EXHAUSTED`.
@@ -194,7 +195,7 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 - Rollout rule: deploy consumers that understand version N+1 before any producer emits it. Producers keep emitting version N until all consumers are upgraded.
 
 ### SSE
-- **Auth:** the client uses `@microsoft/fetch-event-source`, which can send `Authorization: Bearer`, unlike native `EventSource`.
+- **Auth:** the client uses `@microsoft/fetch-event-source`, which can send `Authorization: Bearer`, unlike native `EventSource`. That alone is not enough (M6 part A): the library reuses the headers it was given on every reconnect, so a stream that outlives its token would reconnect with 401 forever. The client passes its own `fetch`, which takes a current token on every (re)connect and a forcibly refreshed one after a 401; a 404 stops reconnecting. The library also treats a clean close as the end, so `onclose` throws unless `job.finished` arrived, which turns a shutdown or timeout close into a reconnect with backoff.
 - **Snapshot on connect:** the first event is a `snapshot` built from Postgres (job status, counts, per-lesson status), followed by deltas (`lesson.completed`, `lesson.failed`, `job.status`). Reconnects never depend on replay. If the job is already terminal, the server sends the snapshot and `job.finished`, then closes.
   - The stream **subscribes before it reads the snapshot**, so no change can fall between the two. Events are published only **after the transaction commits**, so a snapshot read after an event already contains it.
   - The stream remembers the status and lesson statuses it has sent and **forwards only events that move them forward**: a delta the snapshot already contained is dropped, so the client never sees a duplicate or goes backwards. A lesson event the stream cannot place makes it send a fresh `snapshot`.
@@ -452,6 +453,7 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
 5. **Deploy (before the UI):** Terraform + k3s + Cloudflare Tunnel + CI/CD (`deploy.yml`) + Prometheus/Grafana/OTel, the topic-provisioning `Job`, and liveness, readiness and startup probes as defined in [Health probes](#health-probes). This exposes arm64 and memory problems early, and observability exists before the numbers are needed.
    - **Also:** Redis pub/sub SSE fan-out across API replicas (`PUBLISH job:{id}`, see [SSE](#sse)), moved here from M4: it only matters once the API runs more than one replica.
 6. **Product surface + numbers:** minimal React UI, YouTube (one search per module, cached in Postgres), PDF export, k6 run against the fake provider, README with architecture diagram and measured results.
+   - **Part A (done, 2026-11-30, branch `m6-ui`), built before M5:** `web/` (React 19, Vite 8, TypeScript): Auth0 sign-in with the Google connection, and for the local compose stack a dev-server-only sign-in that mints tokens with the e2e `jwt.sh` (the key never reaches the browser); prompt form (one `Idempotency-Key` per topic; `409` links to the running course, `429` counts down `Retry-After`); course list; course page with live progress over SSE; lesson viewer (every block type, highlighted code, answerable MCQs); an engineering panel (job state, stream reconnects and snapshots, provider/model per lesson, failed calls, repairs, failovers, model switches, redeliveries). API: `GET /courses` and `GET /jobs/{id}/calls`. The dev server proxies `/api`, so the API needs no CORS. CI job `web`; the compose e2e covers both new endpoints. Not yet: regenerate and cancel in the UI (no endpoints), YouTube, PDF, k6, README numbers.
 
 ## Stretch
 
@@ -549,6 +551,21 @@ Cut from the top:
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-11-30: Milestone 6 part A (UI); what the plan got wrong**
+
+| Change | Why |
+|---|---|
+| **`GET /courses` built now** | It has been in Core APIs since the first plan, but no milestone listed it, so M1–M4 shipped without it. The UI's first screen needs it. |
+| **New `GET /jobs/{id}/calls`** | The plan asks for an engineering view of providers, retries and failover, but gave it no data source a user can read: `llm_calls` was reachable only through the admin cost report, and SSE carries statuses only. |
+| **Retries show after the fact, not live** | Calls are reported in the result event, so the API learns of a retry only once the lesson finishes. Live retry or failover events need the worker progress event that [Known Limitations](#known-limitations) already proposes for the stuck-job and sweeper clocks. |
+| **"Failover" = a provider change; a model change is a "model switch"** | Groq's per-model rotation and the `fake,fake` chain (used by `chaos/provider-outage.sh` and for local demos; the fakes differ only by model) are moves within one provider. Comparing providers alone hid the fake chain's failover completely. |
+| **SSE auth needs a token per connect, and a forced reconnect** | "fetch-event-source can send `Authorization`" was true but not enough; see [SSE](#sse). |
+| **Local sign-in without Auth0** | The plan assumed Auth0 for the UI, but the compose stack has no tenant (the API gets a placeholder issuer and answers 401). The dev server mints tokens with the e2e issuer's key, so the API's production JWT path still runs. Auth0 itself is configured by env and not exercised here. |
+| **CORS was never planned** | A UI on another origin needs CORS on the API, including `Access-Control-Expose-Headers: Retry-After`, without which the 429 countdown cannot read the header. The dev server proxies `/api` instead; M5's ingress must do the same. |
+| **PARTIAL has no way out in the UI** | The plan's "UI shows Regenerate on failed lessons" depends on `POST /lessons/{id}/regenerate`, still blocked on the M3 prerequisites (SSE dedupe by revision). The UI marks failed lessons and says regenerate is not available. A FAILED course does have a way out: requesting the topic again, which the UI offers. |
+| **The UI came before deploy** | The milestones put deploy (M5) before the UI. Part A was built first, at the owner's request, so the UI has run only against compose, behind the Vite proxy. |
+| **The lesson contract is richer than "heading, paragraph, code, MCQ"** | `contracts/llm/lesson-content` also has `callout` and `list` blocks, and MCQs are their own array, not a block. The renderer covers all of them and skips unknown block types. |
 
 **2026-11-30: Milestone 4**
 

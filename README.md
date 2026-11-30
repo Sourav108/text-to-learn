@@ -2,8 +2,9 @@
 
 A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgres and Redis. The design, decisions and milestones are in [`PLAN.md`](PLAN.md).
 
-**Status: Milestone 2 (done).** Generation is asynchronous end to end; there is no synchronous path.
-- The API stores courses in Postgres, validates Auth0 JWTs, and serves `POST /courses`, `GET /courses/{id}`, `GET /lessons/{id}`, `GET /jobs/{id}` and `GET /jobs/{id}/events` (SSE).
+**Status: Milestones 0–4 and 6 part A done; Milestone 5 (deploy) not started.** Generation is asynchronous end to end; there is no synchronous path.
+- The API stores courses in Postgres, validates Auth0 JWTs, and serves `POST /courses`, `GET /courses`, `GET /courses/{id}`, `GET /lessons/{id}`, `GET /jobs/{id}`, `GET /jobs/{id}/events` (SSE) and `GET /jobs/{id}/calls` (the job's LLM calls).
+- A minimal web client (`web/`, Milestone 6 part A) follows generation live and renders lessons.
 - Kafka topics are declared once in [`deploy/kafka/topics.txt`](deploy/kafka/topics.txt) and created by `create-topics.sh` (the compose `kafka-init` service). Applications never create topics.
 - **Pipeline:** `POST /courses` returns `202` at once and writes `course.requested` to a transactional outbox; a relay publishes it. The Go worker (a Kafka consumer group) generates the outline and publishes `course.outlined`. The API stores modules and QUEUED lessons and fans out one `lesson.requested` per lesson. Workers generate lessons in parallel and publish `lesson.completed`. The API stores each result, counts it, and finishes the job as COMPLETED, PARTIAL (some lessons failed) or FAILED (all failed). Every transition is a conditional update, so duplicate events change nothing.
 - **Progress over SSE:** a snapshot on connect, then one event per finished lesson and per status change, with a `: ping` keep-alive every 15 s. A reconnect never needs replay.
@@ -18,7 +19,7 @@ A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgre
 | `contracts/` | JSON Schemas for LLM output and Kafka events, with fixtures. See [`contracts/README.md`](contracts/README.md). |
 | `deploy/compose/` | Local stack: Postgres 16, Kafka 4.3 (KRaft, single broker) with the one-shot `kafka-init`, Redis 7. |
 | `deploy/kafka/` | `topics.txt` (the single topic declaration), `create-topics.sh` and its test. |
-| `web/` | Placeholder for the React frontend (Milestone 6). |
+| `web/` | React + Vite + TypeScript client: sign-in, prompt form, course list, live progress over SSE, lesson viewer, engineering panel. See [`web/README.md`](web/README.md). |
 | `chaos/` | Kill-worker and provider-outage tests against the compose stack (CI job `chaos`). See [`chaos/README.md`](chaos/README.md). |
 | `.github/workflows/ci.yml` | Lint + tests for api and worker, contract validation, compose smoke test. |
 
@@ -27,7 +28,7 @@ A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgre
 - **Docker** with Compose v2 (Docker Desktop is fine). Required.
 - **JDK 17 or newer** to run Gradle. The build compiles with a Java 21 toolchain, which Gradle downloads if you don't have one.
 - **Go 1.27** for the worker.
-- **Node 22+** for contract validation.
+- **Node 22+** for contract validation and the web client.
 
 Without a local JDK or Go, use the container commands in [Without local toolchains](#without-local-toolchains).
 
@@ -155,6 +156,18 @@ npm ci
 npm run validate
 ```
 
+### 5. Run the web client
+
+Against the containers below (with the e2e issuer, which the dev server uses for dev sign-in):
+
+```sh
+cd web
+npm ci
+npm run dev        # http://localhost:5173
+```
+
+See [`web/README.md`](web/README.md) for dev sign-in, Auth0 and how SSE auth and reconnects work.
+
 ### Run everything in containers
 
 The `apps` profile builds and starts the API and the worker alongside the infrastructure, after `kafka-init` has created the topics. Both images build from the repo root (`docker build -f worker/Dockerfile .`), so they carry the schemas from `contracts/`. The API and the worker talk only through Kafka. The worker uses the fake provider unless `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` are set (for example in a git-ignored `deploy/compose/.env`). The worker's rate limiter (on Redis) keeps real-provider calls under each model's per-minute limit. `FAKE_LATENCY` (default 200ms) sets how long each fake call takes. Without `AUTH0_*` set in your shell, the API starts with placeholder values: probes work, and authenticated calls return 401.
@@ -208,5 +221,6 @@ docker run --rm -v "$PWD":/src -w /src/worker golangci/golangci-lint:v2.15.0 gol
 - **api:** `./gradlew check` on JDK 21.
 - **worker:** golangci-lint and `go test -race`.
 - **contracts:** fixture validation.
+- **web:** eslint, `tsc`, vitest and a production build.
 - **compose:** brings up the full stack (with the e2e issuer) and fails unless every container reports healthy and `kafka-init` succeeded. It then checks `create-topics.sh` against the broker and runs the end-to-end test above.
 - **chaos:** the same stack with a second worker; runs `chaos/kill-worker.sh` (SIGKILL workers mid-generation, zero lost jobs) and `chaos/provider-outage.sh` (primary fails every call, the secondary carries the course).
