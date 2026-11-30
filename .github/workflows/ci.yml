@@ -115,3 +115,35 @@ jobs:
       - name: Tear down
         if: always()
         run: $COMPOSE down -v
+
+  chaos:
+    name: chaos (kill workers mid-generation, provider outage)
+    runs-on: ubuntu-24.04
+    needs: [api, worker]
+    env:
+      # Slow enough that generation spans several kills: 1s per fake call, 3 partitions per worker.
+      FAKE_LATENCY: 1s
+      CONSUMER_CONCURRENCY: "3"
+      RETRY_BASE_DELAY: 50ms
+      RETRY_MAX_DELAY: 200ms
+      # The e2e override provides the token issuer; the chaos override adds worker-2.
+      COMPOSE: >-
+        docker compose -f deploy/compose/docker-compose.yml
+        -f deploy/compose/docker-compose.e2e.yml
+        -f deploy/compose/docker-compose.chaos.yml --profile apps
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate a throwaway signing key and its JWKS
+        run: deploy/compose/e2e/jwt.sh keys
+      - name: Start infra, the API and two workers, wait for healthchecks
+        run: $COMPOSE up -d --build --wait --wait-timeout 300
+      - name: "Kill-worker: SIGKILL a worker repeatedly mid-generation, zero lost jobs"
+        run: chaos/kill-worker.sh
+      - name: "Provider outage: primary fails every call, the secondary carries the course"
+        run: chaos/provider-outage.sh
+      - name: Logs on failure
+        if: failure()
+        run: $COMPOSE logs
+      - name: Tear down
+        if: always()
+        run: $COMPOSE down -v

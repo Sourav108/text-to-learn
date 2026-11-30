@@ -1,0 +1,14 @@
+# Chaos override: a second worker in the same consumer group, so killing one (chaos/kill-worker.sh)
+# moves its partitions to the other. Used on top of the base file and the e2e override:
+#
+#   docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml \
+#     -f deploy/compose/docker-compose.chaos.yml --profile apps up -d --build --wait
+#
+# worker-2 has no host port (only worker publishes 8081); its healthcheck probes inside the container.
+
+services:
+  worker-2:
+    extends:
+      file: docker-compose.yml
+      service: worker
+    ports: !reset []
