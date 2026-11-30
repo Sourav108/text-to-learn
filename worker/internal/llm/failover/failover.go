@@ -15,7 +15,13 @@
 //   - A rejected request (not retryable: bad key, bad request) moves the same
 //     call on to the next provider, since retrying the same one cannot help.
 //   - Any other single failure is returned to the caller, whose retry loop
-//     backs off and tries again (on whichever provider is then preferred).
+//     backs off and tries again. A retry (Attempt.Try >= 2) tries providers
+//     that have not failed since their last success first, so a task fails
+//     over after one failed attempt even while the primary's breaker is
+//     still closed: a lone task (an outline) would otherwise spend all its
+//     attempts on a dead primary before enough failures open the breaker.
+//     First tries always start at the primary, so a transient error does not
+//     spend the secondary's (smaller) quota.
 //
 // When every breaker is open the call waits, within its context, until the
 // first one lets a call through; it fails at once only if none will reopen
@@ -54,7 +60,8 @@ type Member struct {
 // Metrics observes failovers.
 type Metrics interface {
 	// Failover records a call served by a member other than the first, and
-	// why the first was passed over: "circuit_open", "quota" or "rejected".
+	// why the first was passed over: "circuit_open", "quota", "rejected" or
+	// "retry_after_failure".
 	Failover(from, to, reason string)
 }
 
@@ -104,30 +111,54 @@ func (c *Chain) Name() string {
 
 // GenerateOutline implements llm.Provider.
 func (c *Chain) GenerateOutline(ctx context.Context, req llm.OutlineRequest) (llm.Result, error) {
-	return c.do(ctx, func(p llm.Provider) (llm.Result, error) { return p.GenerateOutline(ctx, req) })
+	return c.do(ctx, req.Attempt.Try > 1, func(p llm.Provider) (llm.Result, error) { return p.GenerateOutline(ctx, req) })
 }
 
 // GenerateLesson implements llm.Provider.
 func (c *Chain) GenerateLesson(ctx context.Context, req llm.LessonRequest) (llm.Result, error) {
-	return c.do(ctx, func(p llm.Provider) (llm.Result, error) { return p.GenerateLesson(ctx, req) })
+	return c.do(ctx, req.Attempt.Try > 1, func(p llm.Provider) (llm.Result, error) { return p.GenerateLesson(ctx, req) })
 }
 
 // Repair implements llm.Provider. A repair may go to another provider than
 // the call it repairs: any model can fix output against the contract.
 func (c *Chain) Repair(ctx context.Context, req llm.RepairRequest) (llm.Result, error) {
-	return c.do(ctx, func(p llm.Provider) (llm.Result, error) { return p.Repair(ctx, req) })
+	retry := (req.Lesson != nil && req.Lesson.Attempt.Try > 1) || (req.Outline != nil && req.Outline.Attempt.Try > 1)
+	return c.do(ctx, retry, func(p llm.Provider) (llm.Result, error) { return p.Repair(ctx, req) })
 }
 
-func (c *Chain) do(ctx context.Context, call func(llm.Provider) (llm.Result, error)) (llm.Result, error) {
+// order is the members in the order to try them: as configured, except that
+// a retry moves members that are failing to the end.
+func (c *Chain) order(retry bool) (members []Member, demoted string) {
+	if !retry {
+		return c.members, ""
+	}
+	var healthy, failing []Member
+	for _, m := range c.members {
+		if m.Breaker.Failing() {
+			failing = append(failing, m)
+		} else {
+			healthy = append(healthy, m)
+		}
+	}
+	if len(failing) == 0 || len(healthy) == 0 {
+		return c.members, ""
+	}
+	if c.members[0].Breaker.Failing() {
+		demoted = "retry_after_failure"
+	}
+	return append(healthy, failing...), demoted
+}
+
+func (c *Chain) do(ctx context.Context, retry bool, call func(llm.Provider) (llm.Result, error)) (llm.Result, error) {
 	var earlier []llm.Call
 	for {
 		var readyAt time.Time
 		probing := false
-		skipped := "" // why the first member was passed over
-		for i, m := range c.members {
+		members, skipped := c.order(retry) // skipped: why the primary was passed over
+		for i, m := range members {
 			ok, at := m.Breaker.Allow()
 			if !ok {
-				if i == 0 {
+				if i == 0 && skipped == "" {
 					skipped = "circuit_open"
 				}
 				if at.IsZero() {
@@ -140,7 +171,7 @@ func (c *Chain) do(ctx context.Context, call func(llm.Provider) (llm.Result, err
 			res, err := call(m.Provider)
 			if err == nil {
 				m.Breaker.Success()
-				if i > 0 {
+				if m.Label != c.members[0].Label {
 					c.metrics.Failover(c.members[0].Label, m.Label, skipped)
 				}
 				res.Earlier = append(append([]llm.Call{}, earlier...), res.Earlier...)
@@ -159,19 +190,19 @@ func (c *Chain) do(ctx context.Context, call func(llm.Provider) (llm.Result, err
 				}
 				m.Breaker.Trip(c.now().Add(wait))
 				earlier = append(append(earlier, e.Earlier...), e.Call)
-				if i == 0 {
+				if i == 0 && skipped == "" {
 					skipped = "quota"
 				}
 				if at := c.now().Add(wait); readyAt.IsZero() || at.Before(readyAt) {
 					readyAt = at
 				}
 				continue
-			case e.Counts() && !e.Retryable && i < len(c.members)-1:
+			case e.Counts() && !e.Retryable && i < len(members)-1:
 				// Rejected (bad key, bad request): retrying this provider cannot
 				// help, but the next one may accept the same call.
 				m.Breaker.Failure()
 				earlier = append(append(earlier, e.Earlier...), e.Call)
-				if i == 0 {
+				if i == 0 && skipped == "" {
 					skipped = "rejected"
 				}
 				continue

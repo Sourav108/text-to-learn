@@ -173,6 +173,15 @@ func (b *Breaker) Trip(until time.Time) {
 	b.notify(t)
 }
 
+// Failing reports whether the provider's last counted call failed: the
+// breaker is open or half-open, or closed with failures since the last
+// success.
+func (b *Breaker) Failing() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.state != Closed || b.failures > 0
+}
+
 // State is the current state (Open stays Open until the next Allow after it
 // times out).
 func (b *Breaker) State() State {

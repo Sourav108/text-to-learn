@@ -305,6 +305,33 @@ func TestACancelledWaitReturnsTheContextError(t *testing.T) {
 	}
 }
 
+func TestARetryTriesAProviderThatHasNotFailedFirst(t *testing.T) {
+	f := newFixture(t, []error{outage}, []error{nil})
+	if _, err := f.lesson(t); !is(err, outage) { // try 1: the primary, which fails
+		t.Fatalf("got %v", err)
+	}
+	res, err := f.chain.GenerateLesson(context.Background(), llm.LessonRequest{Attempt: llm.Attempt{Try: 2}})
+	servedBy(t, res, err, "groq")
+	if f.failovers.got[0] != "gemini>groq:retry_after_failure" {
+		t.Fatalf("failovers %v", f.failovers.got)
+	}
+	// A first try still starts at the primary while its breaker is closed.
+	if _, err := f.lesson(t); !is(err, outage) || f.primary.count() != 2 {
+		t.Fatalf("first try: %v, primary calls %d", err, f.primary.count())
+	}
+	// A repair inside a retry follows the same order.
+	res, err = f.chain.Repair(context.Background(), llm.RepairRequest{Lesson: &llm.LessonRequest{Attempt: llm.Attempt{Try: 2}}})
+	servedBy(t, res, err, "groq")
+}
+
+func TestARetryKeepsTheOrderWhenEveryProviderIsFailing(t *testing.T) {
+	f := newFixture(t, []error{outage, nil}, []error{outage, nil})
+	_, _ = f.lesson(t)
+	f.breakers[1].Failure()
+	res, err := f.chain.GenerateLesson(context.Background(), llm.LessonRequest{Attempt: llm.Attempt{Try: 2}})
+	servedBy(t, res, err, "gemini")
+}
+
 func TestNewNeedsAProvider(t *testing.T) {
 	if _, err := New(nil); err == nil {
 		t.Fatal("empty chain accepted")

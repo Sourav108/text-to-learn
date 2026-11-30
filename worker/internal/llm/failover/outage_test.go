@@ -101,3 +101,41 @@ func TestAPrimaryOutageIsCarriedByTheSecondary(t *testing.T) {
 		})
 	}
 }
+
+// Regression (found by chaos/provider-outage.sh): a lone task, such as a
+// course's outline, must fail over even though its own failures are too few
+// to open the breaker (BREAKER_FAILURES 5 > MAX_ATTEMPTS 3).
+func TestALoneOutlineFailsOverBeforeTheBreakerOpens(t *testing.T) {
+	set, err := contracts.Load("../../../../contracts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var members []failover.Member
+	for i, rate := range []float64{1, 0} {
+		label := fmt.Sprintf("fake-%d", i+1)
+		members = append(members, failover.Member{
+			Label:    label,
+			Provider: fake.New(fake.Config{Seed: 1, FailureRate: rate, Model: label}),
+			Breaker:  breaker.New(breaker.Config{Name: label, Failures: 5, OpenFor: time.Hour}),
+		})
+	}
+	chain, err := failover.New(members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := generate.New(chain, set, generate.WithRetry(generate.RetryPolicy{MaxAttempts: 3, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}))
+	_, usage, err := svc.Outline(context.Background(), generate.Request{
+		Topic: "Kafka", TopicNorm: "kafka", PromptVersion: 1, Delivery: 1,
+		Constraints: llm.Constraints{Modules: llm.Range{Min: 3, Max: 6}, LessonsPerModule: llm.Range{Min: 3, Max: 5}},
+	})
+	if err != nil {
+		t.Fatalf("outline failed: %v", err)
+	}
+	var got []string
+	for _, c := range usage.Calls {
+		got = append(got, c.Model+":"+string(c.Outcome))
+	}
+	if fmt.Sprint(got) != "[fake-1:ERROR fake-2:OK]" {
+		t.Fatalf("calls %v, want one failure on the primary, then the secondary on the retry", got)
+	}
+}
