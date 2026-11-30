@@ -9,6 +9,13 @@ import io.github.sourav108.texttolearn.generation.GenerationProperties;
 import io.github.sourav108.texttolearn.job.JobRepository;
 import io.github.sourav108.texttolearn.job.StaleJobGuard;
 import io.github.sourav108.texttolearn.outbox.OutboxRepository;
+import io.github.sourav108.texttolearn.ratelimit.RateLimitProperties;
+import io.github.sourav108.texttolearn.ratelimit.RedisTokenBucket;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
@@ -22,6 +29,11 @@ import tools.jackson.databind.node.ObjectNode;
  * or retry a FAILED one. It also records the Idempotency-Key with the response, and for a new job
  * writes a {@code course.requested} outbox row; the relay publishes it after commit. Generation
  * then runs in the workers, and the client follows the job ({@code GET /jobs/{id}/events}).
+ *
+ * <p>Two guards answer 429 with {@code Retry-After}: the per-user token bucket (Redis, every
+ * request that is not an idempotent replay; fails open) and the daily generation quota (Postgres,
+ * only requests that would start a generation, checked in the deciding transaction under a per-user
+ * lock). Every decision is recorded in {@code course_requests}.
  */
 @Service
 public class CourseService {
@@ -36,6 +48,10 @@ public class CourseService {
   private final GenerationProperties generation;
   private final IdempotencyProperties idempotencyProps;
   private final TransactionTemplate tx;
+  private final CourseRequestRepository requests;
+  private final RedisTokenBucket buckets;
+  private final RateLimitProperties limits;
+  private final Clock clock;
 
   public CourseService(
       CourseRepository courses,
@@ -47,7 +63,11 @@ public class CourseService {
       EventFactory events,
       GenerationProperties generation,
       IdempotencyProperties idempotencyProps,
-      TransactionTemplate tx) {
+      TransactionTemplate tx,
+      CourseRequestRepository requests,
+      RedisTokenBucket buckets,
+      RateLimitProperties limits,
+      Clock clock) {
     this.courses = courses;
     this.enrollments = enrollments;
     this.idempotency = idempotency;
@@ -58,6 +78,10 @@ public class CourseService {
     this.generation = generation;
     this.idempotencyProps = idempotencyProps;
     this.tx = tx;
+    this.requests = requests;
+    this.buckets = buckets;
+    this.limits = limits;
+    this.clock = clock;
   }
 
   public CourseRequestResult requestCourse(UUID userId, String idempotencyKey, String rawTopic) {
@@ -67,6 +91,18 @@ public class CourseService {
     Optional<CourseRequestResult> replay = replay(userId, idempotencyKey, requestHash);
     if (replay.isPresent()) {
       return replay.get();
+    }
+
+    RedisTokenBucket.Decision bucket =
+        buckets.take("rl:user:" + userId + ":courses", limits.courseRequests());
+    if (!bucket.allowed()) {
+      throw ApiException.tooManyRequests(
+          "Too many course requests: at most "
+              + limits.courseRequests().capacity()
+              + " at once, then one every "
+              + limits.courseRequests().refillEvery().toSeconds()
+              + "s",
+          bucket.retryAfter());
     }
 
     try {
@@ -97,7 +133,9 @@ public class CourseService {
     CourseRequestResult result;
 
     if (courses.insertIfAbsent(courseId, topic, pv, userId)) {
+      checkDailyQuota(userId);
       result = startNewJob(userId, courseId, topic);
+      requests.record(userId, courseId, result.jobId(), CourseRequestRepository.Outcome.GENERATED);
     } else {
       CourseRepository.CourseRef existing = courses.lockByTopic(topic.hash(), pv);
       String status = existing.status();
@@ -107,13 +145,17 @@ public class CourseService {
         status = "FAILED";
       }
       if ("FAILED".equals(status) && courses.resetFailed(existing.id())) {
+        checkDailyQuota(userId);
         result = startNewJob(userId, existing.id(), topic);
+        requests.record(
+            userId, existing.id(), result.jobId(), CourseRequestRepository.Outcome.RETRIED);
         // Everyone already enrolled follows the new job, not the failed one.
         enrollments.repointCourse(existing.id(), result.jobId());
       } else {
         UUID jobId = jobs.latestCourseJob(existing.id());
         enrollments.enrollIfAbsent(userId, existing.id(), jobId, true);
         result = new CourseRequestResult(jobId, existing.id(), true);
+        requests.record(userId, existing.id(), jobId, CourseRequestRepository.Outcome.DEDUPLICATED);
       }
     }
 
@@ -121,6 +163,28 @@ public class CourseService {
       throw new KeyTakenConcurrently();
     }
     return result;
+  }
+
+  /**
+   * Refuses a new generation past the user's daily quota (UTC day). Throwing rolls back the whole
+   * decision, including a course row this transaction just inserted.
+   */
+  private void checkDailyQuota(UUID userId) {
+    requests.lockUser(userId);
+    Instant now = clock.instant();
+    Instant dayStart =
+        LocalDate.ofInstant(now, ZoneOffset.UTC).atStartOfDay().toInstant(ZoneOffset.UTC);
+    int used = requests.generationsSince(userId, dayStart);
+    if (used >= limits.dailyGenerations()) {
+      Instant reset = dayStart.plus(Duration.ofDays(1));
+      throw ApiException.tooManyRequests(
+          "Daily limit of "
+              + limits.dailyGenerations()
+              + " new course generations reached (joining an existing course does not count);"
+              + " resets at "
+              + reset,
+          Duration.between(now, reset));
+    }
   }
 
   private CourseRequestResult startNewJob(UUID userId, UUID courseId, NormalizedTopic topic) {

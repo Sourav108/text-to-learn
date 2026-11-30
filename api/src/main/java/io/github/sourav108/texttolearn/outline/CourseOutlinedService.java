@@ -1,5 +1,6 @@
 package io.github.sourav108.texttolearn.outline;
 
+import io.github.sourav108.texttolearn.cost.LlmCallRecorder;
 import io.github.sourav108.texttolearn.course.CourseRepository;
 import io.github.sourav108.texttolearn.course.CourseRepository.OutlinedCourse;
 import io.github.sourav108.texttolearn.course.CourseRepository.QueuedLesson;
@@ -39,12 +40,16 @@ public class CourseOutlinedService {
   private final GenerationProperties generation;
   private final JobEventBus bus;
 
+  private final LlmCallRecorder calls;
+
   public CourseOutlinedService(
       JobRepository jobs,
       CourseRepository courses,
       LessonTasks lessonTasks,
       GenerationProperties generation,
-      JobEventBus bus) {
+      JobEventBus bus,
+      LlmCallRecorder calls) {
+    this.calls = calls;
     this.jobs = jobs;
     this.courses = courses;
     this.lessonTasks = lessonTasks;
@@ -65,6 +70,7 @@ public class CourseOutlinedService {
     UUID courseId = UUID.fromString(event.path("courseId").asString());
     JsonNode payload = event.path("payload");
     logUsage(jobId, payload.path("usage"));
+    calls.record(event); // real calls, whether or not this result still applies
 
     if ("FAILED".equals(payload.path("status").asString())) {
       JsonNode error = payload.path("error");

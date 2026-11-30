@@ -27,6 +27,8 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-flyway")
     implementation("org.springframework.boot:spring-boot-starter-security-oauth2-resource-server")
     implementation("org.springframework.boot:spring-boot-starter-kafka")
+    // Per-user rate limiting (token bucket in a Lua script) and the Redis health indicator.
+    implementation("org.springframework.boot:spring-boot-starter-data-redis")
     // Validates consumed Kafka events against contracts/events (on the classpath, see processResources).
     implementation("com.networknt:json-schema-validator:3.0.9")
     implementation("org.flywaydb:flyway-database-postgresql")

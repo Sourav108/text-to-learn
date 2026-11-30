@@ -15,23 +15,31 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtGra
 import org.springframework.security.web.SecurityFilterChain;
 
 /**
- * Stateless bearer-token API. Only health probes are public. {@code /admin/**} needs the {@code
- * admin:dlq} permission: Auth0 RBAC puts a user's API permissions in the token's {@code
- * permissions} claim (with "Add Permissions in the Access Token" turned on for the API).
+ * Stateless bearer-token API. Only health probes are public. Admin endpoints need an Auth0 RBAC
+ * permission in the token's {@code permissions} claim (with "Add Permissions in the Access Token"
+ * turned on for the API): {@code admin:dlq} for {@code /admin/dlq/**}, {@code admin:reports} for
+ * {@code /admin/cost-report}. Any other {@code /admin} path is denied.
  */
 @Configuration
 public class SecurityConfig {
 
-  /** The permission that allows {@code /admin/**} (DLQ replay). */
+  /** The permission that allows {@code /admin/dlq/**} (DLQ replay). */
   public static final String ADMIN_DLQ = "admin:dlq";
+
+  /** The permission that allows {@code /admin/cost-report}. */
+  public static final String ADMIN_REPORTS = "admin:reports";
 
   @Bean
   SecurityFilterChain api(HttpSecurity http) throws Exception {
     http.authorizeHttpRequests(auth ->
             auth.requestMatchers("/actuator/health", "/actuator/health/**")
                 .permitAll()
-                .requestMatchers("/admin/**")
+                .requestMatchers("/admin/dlq/**")
                 .hasAuthority(ADMIN_DLQ)
+                .requestMatchers("/admin/cost-report")
+                .hasAuthority(ADMIN_REPORTS)
+                .requestMatchers("/admin/**")
+                .denyAll()
                 .anyRequest()
                 .authenticated())
         .oauth2ResourceServer(

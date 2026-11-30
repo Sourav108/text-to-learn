@@ -107,4 +107,23 @@ class JobStreamShutdownTest {
     assertThat(emitter.completed.await(5, TimeUnit.SECONDS)).isTrue();
     assertThat(emitter.names).containsExactly("snapshot");
   }
+
+  /**
+   * Spring may stop and start lifecycle beans again (the test framework pauses cached contexts this
+   * way): streams must open after a restart.
+   */
+  @Test
+  void streamsOpenAgainAfterAStopAndStart() throws InterruptedException {
+    UUID jobId = UUID.randomUUID();
+    JobStreams streams = new JobStreams(new JobEventBus(), generating(jobId), PROPS);
+    streams.start();
+    streams.stop();
+    assertThat(streams.isRunning()).isFalse();
+
+    streams.start();
+    SseEmitter emitter = streams.open(jobId);
+    assertThat(emitter).isNotNull();
+    assertThat(streams.openCount()).isEqualTo(1);
+    streams.stop();
+  }
 }

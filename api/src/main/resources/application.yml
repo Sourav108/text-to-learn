@@ -14,6 +14,13 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      # Short: rate limiting fails open, so a slow or absent Redis must cost a request at most this.
+      timeout: 200ms
+      connect-timeout: 200ms
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     producer:
@@ -81,6 +88,31 @@ ttl:
     replay:
       # Most DLQ records one POST /admin/dlq/replay call reports (and replays).
       max-records: 500
+  rate-limit:
+    # Per-user token bucket on POST /courses (every request, joins included): a burst of
+    # `capacity`, refilled at one token per `refill-every`. Redis-backed; if Redis is unavailable
+    # requests are allowed (fail open) and counted in ttl.ratelimit.fail.open.
+    course-requests:
+      capacity: ${TTL_RATE_LIMIT_CAPACITY:5}
+      refill-every: ${TTL_RATE_LIMIT_REFILL_EVERY:PT6S}
+    # New generations (GENERATED or RETRIED, not joins) per user per UTC day. Postgres-backed: the
+    # count is taken in the transaction that decides whether a request generates.
+    daily-generations: ${TTL_DAILY_GENERATIONS:5}
+  cost:
+    # ESTIMATES, not billing data: paid-tier list prices in USD per 1M tokens. A call's model is
+    # matched by the longest model-prefix of its provider; a call with no match has no estimate.
+    # Free-tier calls are not billed at all. Verify before relying on them; sources as of 2026-11-30:
+    # Gemini https://ai.google.dev/gemini-api/docs/pricing, Groq https://console.groq.com/docs/models
+    prices:
+      - { provider: gemini, model-prefix: gemini-3.5-flash-lite, input-per-mtok: 0.30, output-per-mtok: 2.50 }
+      - { provider: gemini, model-prefix: gemini-3.1-flash-lite, input-per-mtok: 0.25, output-per-mtok: 1.50 }
+      # 2.5 Flash-Lite: read from a summary of the pricing page, not verbatim.
+      - { provider: gemini, model-prefix: gemini-2.5-flash-lite, input-per-mtok: 0.10, output-per-mtok: 0.40 }
+      - { provider: groq, model-prefix: openai/gpt-oss-120b, input-per-mtok: 0.15, output-per-mtok: 0.60 }
+      - { provider: groq, model-prefix: openai/gpt-oss-20b, input-per-mtok: 0.075, output-per-mtok: 0.30 }
+      - { provider: groq, model-prefix: qwen/qwen3.8-27b, input-per-mtok: 0.80, output-per-mtok: 4.00 }
+      # Not a real price: lets tests and the fake-provider e2e produce figures.
+      - { provider: fake, model-prefix: fake-, input-per-mtok: 0.10, output-per-mtok: 0.40 }
   sse:
     keep-alive: PT15S   # ': ping' after this much idle time (Cloudflare's idle timeout is longer)
     timeout: PT30M      # longest a stream stays open; the client reconnects and gets a snapshot
@@ -98,5 +130,11 @@ management:
       group:
         liveness:
           include: livenessState
+        # Not Redis: rate limiting fails open, so Redis is optional by design. Gating readiness on
+        # it would take every replica out of rotation during a Redis outage, blocking all requests.
+        # Its state is in /actuator/health/dependencies (failed-open requests: ttl.ratelimit.fail.open).
         readiness:
           include: readinessState,db
+        # Every backing service, Redis included: for dashboards, never for probes.
+        dependencies:
+          include: db,redis

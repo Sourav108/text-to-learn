@@ -1,5 +1,6 @@
 package io.github.sourav108.texttolearn.lesson;
 
+import io.github.sourav108.texttolearn.cost.LlmCallRecorder;
 import io.github.sourav108.texttolearn.course.CourseRepository;
 import io.github.sourav108.texttolearn.event.InvalidEventException;
 import io.github.sourav108.texttolearn.job.JobRepository;
@@ -44,12 +45,16 @@ public class LessonCompletedService {
   private final JobEventBus bus;
   private final JsonMapper json;
 
+  private final LlmCallRecorder calls;
+
   public LessonCompletedService(
       LessonRepository lessons,
       JobRepository jobs,
       CourseRepository courses,
       JobEventBus bus,
-      JsonMapper json) {
+      JsonMapper json,
+      LlmCallRecorder calls) {
+    this.calls = calls;
     this.lessons = lessons;
     this.jobs = jobs;
     this.courses = courses;
@@ -73,6 +78,7 @@ public class LessonCompletedService {
     int revision = payload.path("revision").asInt();
     boolean succeeded = "SUCCEEDED".equals(payload.path("status").asString());
     logUsage(jobId, lessonId, payload.path("usage"));
+    calls.record(event); // real calls, whether or not this result still applies
 
     boolean changed;
     if (succeeded) {
