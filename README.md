@@ -7,14 +7,14 @@ A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgre
 - Kafka topics are declared once in [`deploy/kafka/topics.txt`](deploy/kafka/topics.txt) and created by `create-topics.sh` (the compose `kafka-init` service). Applications never create topics.
 - **Pipeline:** `POST /courses` returns `202` at once and writes `course.requested` to a transactional outbox; a relay publishes it. The Go worker (a Kafka consumer group) generates the outline and publishes `course.outlined`. The API stores modules and QUEUED lessons and fans out one `lesson.requested` per lesson. Workers generate lessons in parallel and publish `lesson.completed`. The API stores each result, counts it, and finishes the job as COMPLETED, PARTIAL (some lessons failed) or FAILED (all failed). Every transition is a conditional update, so duplicate events change nothing.
 - **Progress over SSE:** a snapshot on connect, then one event per finished lesson and per status change, with a `: ping` keep-alive every 15 s. A reconnect never needs replay.
-- The worker uses the **fake** provider by default and Gemini when configured, and validates every LLM output and every event against `contracts/`. Retries, repair, DLQ replay and Groq failover come in Milestone 3.
+- The worker uses the **fake** provider by default and Gemini when configured, and validates every LLM output and every event against `contracts/`. It retries failed calls with backoff and jitter and repairs invalid output once per attempt; tasks that still fail are dead-lettered, and an admin endpoint replays dead-lettered records. Groq failover, the rate limiter and the circuit breaker come later in Milestone 3.
 
 ## Repository layout
 
 | Path | What it is |
 |---|---|
 | `api/` | Spring Boot 4.2 service (Java 21, Gradle): Flyway schema, Auth0 resource server, outbox relay, Kafka consumers, course/job/lesson endpoints, SSE. |
-| `worker/` | Go 1.27 service: Kafka consumer group (franz-go) with fake and Gemini providers; serves only `/healthz` and `/readyz`. |
+| `worker/` | Go 1.27 service: Kafka consumer group (franz-go) with fake and Gemini providers, retries and repair; serves `/healthz`, `/readyz` and `/metrics`. |
 | `contracts/` | JSON Schemas for LLM output and Kafka events, with fixtures. See [`contracts/README.md`](contracts/README.md). |
 | `deploy/compose/` | Local stack: Postgres 16, Kafka 4.3 (KRaft, single broker) with the one-shot `kafka-init`, Redis 7. |
 | `deploy/kafka/` | `topics.txt` (the single topic declaration), `create-topics.sh` and its test. |
@@ -69,6 +69,7 @@ Tests start their own Postgres and Kafka (with the topics from `topics.txt`) wit
 | `GET /lessons/{id}` | Bearer, enrolled users | One lesson with its content (`contracts/llm/lesson-content`) |
 | `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts (`doneLessons` succeeded, `failedLessons` failed); `error` says why a job failed or is PARTIAL. A running job with no progress for 1 hour (`TTL_JOB_MAX_AGE`; nothing since relay publish, the outline or the last lesson result for that long, or, while still QUEUED, created that long ago) is failed with `TIMED_OUT` when read, so a lost lesson result cannot leave it running forever. |
 | `GET /jobs/{id}/events` | Bearer, requester or enrolled users | SSE progress stream, see below |
+| `POST /admin/dlq/replay` | Bearer with the `admin:dlq` permission | Re-publishes dead-lettered records to their source topic. Query: `jobId` (optional), `topic` (one source or `.dlq` topic; all four if omitted), `dryRun` (**default `true`**: report only). See [Reliability](#reliability). |
 | `GET /actuator/health/{liveness,readiness}` | none | Probes; readiness includes Postgres |
 
 Errors are RFC 9457 problem details (`application/problem+json`).
@@ -91,9 +92,16 @@ Idle streams get a `: ping` comment every 15 s (`ttl.sse.keep-alive`), and close
 curl -N -H "Authorization: Bearer $TOKEN" localhost:8080/jobs/<jobId>/events
 ```
 
+#### Reliability
+
+- **Worker retries and repair.** A task (one outline or one lesson) gets up to `MAX_ATTEMPTS` attempts (default 3). An attempt is one generate call plus, if the output fails schema or semantic validation, one repair call. Retryable failures (retryable provider errors, 429, invalid output) back off from `RETRY_BASE_DELAY` doubling to `RETRY_MAX_DELAY` with full jitter; terminal ones (safety blocks, non-retryable provider errors, the task timeout) end the task at once. A task that still fails publishes its FAILED result **and** a copy of the task on `<topic>.dlq`.
+- **DLQ headers.** Every record on the four `.dlq` topics, from the worker or the API, carries `error_class`, `error_message`, `attempts`, `first_failed_at` and its provenance `source_topic`, `source_partition`, `source_offset`. The API's consumers retry a record 3 times (500 ms backoff, doubling) before dead-lettering it; invalid or unknown-version events go straight to the DLQ.
+- **Replay** (`POST /admin/dlq/replay`). Each record is replayed at most once (recorded in `dlq_replays`, V5) and through the outbox, in one transaction per record. Results (`course.outlined`, `lesson.completed`) are re-published as they are; the API's conditional updates ignore stale ones. `course.requested` is replayed only while its job is QUEUED or OUTLINING. `lesson.requested` is replayed only while the lesson is still QUEUED at the record's revision, and counts as one more delivery; a lesson already reported FAILED is not reopened (that is what regenerate will be for). The response lists every matching record with what was done and why. Admin access is the Auth0 RBAC permission `admin:dlq` in the token's `permissions` claim (turn on "Add Permissions in the Access Token" for the API).
+- **Stuck-lesson sweeper.** Every `TTL_SWEEPER_INTERVAL` (60 s), a lesson of a GENERATING job that has been QUEUED with no result for `TTL_SWEEPER_QUEUED_TIMEOUT` (10 min) is re-enqueued with its attempt count raised, until it has had `TTL_SWEEPER_MAX_ATTEMPTS` (3) deliveries; then it is FAILED (`TIMED_OUT`) and counted like a worker's FAILED result, so the job still finishes. The clock runs from when the lesson was (re-)enqueued, so keep the timeout above the longest Kafka backlog you expect. Safe on several API replicas (`FOR UPDATE SKIP LOCKED`, conditional updates).
+
 ### 3. Run the worker
 
-The worker joins consumer group `ttl-worker` on Kafka from step 1 and consumes `course.requested` and `lesson.requested`. It publishes `course.outlined` and `lesson.completed`; a failed generation is published as a FAILED result, not retried (retries arrive in Milestone 3). `/readyz` returns 200 once it has joined the group (and 503 before). Its tests run against an in-process Kafka (franz-go's `kfake`), so they need no Docker.
+The worker joins consumer group `ttl-worker` on Kafka from step 1 and consumes `course.requested` and `lesson.requested`. It publishes `course.outlined` and `lesson.completed`; a task that still fails after its retries is published as a FAILED result and dead-lettered (see [Reliability](#reliability)). `/readyz` returns 200 once it has joined the group (and 503 before). `/metrics` serves Prometheus metrics, including `ttl_worker_repairs_total{kind,result}` (repair success rate), `ttl_worker_retries_total{kind,class}` and `ttl_worker_dlq_records_total{topic,error_class}`. Its tests run against an in-process Kafka (franz-go's `kfake`), so they need no Docker.
 
 ```sh
 cd worker
@@ -112,9 +120,11 @@ golangci-lint run ./...              # needs golangci-lint v2
 | `KAFKA_BROKERS` | `localhost:9092` | Seed brokers, comma-separated |
 | `KAFKA_GROUP` | `ttl-worker` | Consumer group |
 | `CONSUMER_CONCURRENCY` | `12` (fake), `1` (real providers) | Partitions processed at once; records within a partition are always in order. **Must be 1 with a real provider** until the rate limiter (Milestone 3): one record at a time keeps a course under the free-tier RPM. |
-| `GENERATE_TIMEOUT` | `120s` | Budget for one task (one outline or one lesson) |
+| `GENERATE_TIMEOUT` | `120s` | Budget for one task (one outline or one lesson), retries included |
+| `MAX_ATTEMPTS` | `3` | Attempts per task; each may include one repair call |
+| `RETRY_BASE_DELAY`, `RETRY_MAX_DELAY` | `2s`, `8s` | Backoff before attempts 2, 3, …: doubling from the base, capped, with full jitter |
 | `WORKER_VERSION` | `dev` | Reported in DLQ headers |
-| `FAKE_SEED`, `FAKE_LATENCY`, `FAKE_LATENCY_JITTER`, `FAKE_FAILURE_RATE`, `FAKE_INVALID_JSON_RATE` | `1`, `200ms`, `0`, `0`, `0` | Fake provider behaviour; outcomes are reproducible for a given seed |
+| `FAKE_SEED`, `FAKE_LATENCY`, `FAKE_LATENCY_JITTER`, `FAKE_FAILURE_RATE`, `FAKE_INVALID_JSON_RATE` | `1`, `200ms`, `0`, `0`, `0` | Fake provider behaviour; outcomes are reproducible for a given seed, and each attempt rolls separately. Invalid JSON is truncated output, which exercises repair. |
 
 ### 4. Validate the contracts
 
@@ -136,7 +146,7 @@ curl localhost:8081/readyz
 
 ### End-to-end test (also runs in CI)
 
-Posts a topic, follows `GET /jobs/{id}/events` until the job finishes, and checks that the events arrive in order with every lesson accounted for. It then reads every `GET /lessons/{id}` (validated against `contracts/llm/lesson-content`), checks Postgres and the outbox, reconnects to the finished job, and checks access control. All of this runs through the real worker (fake provider). A throwaway key signs the tokens, and a static JWKS container stands in for Auth0, so the API's production JWT validation runs unchanged. Needs `openssl`, `perl`, `jq` and Node (`npm ci` in `contracts/`). CI sets `FAKE_LATENCY=500ms`, so the stream sees lessons finish one by one.
+Posts a topic, follows `GET /jobs/{id}/events` until the job finishes, and checks that the events arrive in order with every lesson accounted for. It then reads every `GET /lessons/{id}` (validated against `contracts/llm/lesson-content`), checks Postgres and the outbox, reconnects to the finished job, and checks access control. All of this runs through the real worker (fake provider). A throwaway key signs the tokens, and a static JWKS container stands in for Auth0, so the API's production JWT validation runs unchanged. Needs `openssl`, `perl`, `jq` and Node (`npm ci` in `contracts/`). CI sets `FAKE_LATENCY=500ms`, so the stream sees lessons finish one by one, and injects faults (`FAKE_FAILURE_RATE=0.2`, `FAKE_INVALID_JSON_RATE=0.3`, `MAX_ATTEMPTS=10`, short backoffs): the test then also checks the worker's metrics show retries or repairs, and the course must still complete.
 
 ```sh
 deploy/compose/e2e/jwt.sh keys
