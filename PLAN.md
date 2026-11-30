@@ -510,6 +510,10 @@ Cut from the top:
 - k6 run
 - ADRs
 
+## Known Limitations
+
+- **Stuck-job clock starts at relay publish, not worker pickup.** `jobs.last_progress_at` is first set by the relay's QUEUED → OUTLINING update, when it publishes `course.requested`; the API never learns when a worker actually consumes it. So time a job spends waiting in a Kafka backlog counts against `ttl.jobs.max-age`, and a long enough backlog can time out a job that never stalled. Accepted for now: the guard is a bound until M3's sweeper. **If it needs fixing:** the worker publishes a progress event (e.g. on picking up the task) and the API consumes it and sets `last_progress_at`, like every other state change. Never a direct DB write from the worker: the API owns job state.
+
 ## Review Status
 
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
