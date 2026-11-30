@@ -7,7 +7,7 @@ A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgre
 - Kafka topics are declared once in [`deploy/kafka/topics.txt`](deploy/kafka/topics.txt) and created by `create-topics.sh` (the compose `kafka-init` service). Applications never create topics.
 - **Pipeline:** `POST /courses` returns `202` at once and writes `course.requested` to a transactional outbox; a relay publishes it. The Go worker (a Kafka consumer group) generates the outline and publishes `course.outlined`. The API stores modules and QUEUED lessons and fans out one `lesson.requested` per lesson. Workers generate lessons in parallel and publish `lesson.completed`. The API stores each result, counts it, and finishes the job as COMPLETED, PARTIAL (some lessons failed) or FAILED (all failed). Every transition is a conditional update, so duplicate events change nothing.
 - **Progress over SSE:** a snapshot on connect, then one event per finished lesson and per status change, with a `: ping` keep-alive every 15 s. A reconnect never needs replay.
-- The worker uses the **fake** provider by default and Gemini when configured, and validates every LLM output and every event against `contracts/`. It retries failed calls with backoff and jitter and repairs invalid output once per attempt; tasks that still fail are dead-lettered, and an admin endpoint replays dead-lettered records. Groq failover, the rate limiter and the circuit breaker come later in Milestone 3.
+- The worker uses the **fake** provider by default and Gemini when configured, and validates every LLM output and every event against `contracts/`. It retries failed calls with backoff and jitter and repairs invalid output once per attempt; tasks that still fail are dead-lettered, and an admin endpoint replays dead-lettered records. Providers form a failover chain (Gemini, then Groq), each behind its own circuit breaker. The global rate limiter comes later in Milestone 3.
 
 ## Repository layout
 
@@ -19,7 +19,7 @@ A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgre
 | `deploy/compose/` | Local stack: Postgres 16, Kafka 4.3 (KRaft, single broker) with the one-shot `kafka-init`, Redis 7. |
 | `deploy/kafka/` | `topics.txt` (the single topic declaration), `create-topics.sh` and its test. |
 | `web/` | Placeholder for the React frontend (Milestone 6). |
-| `chaos/` | Placeholder for the kill-worker test (Milestone 3). |
+| `chaos/` | Kill-worker and provider-outage tests against the compose stack (CI job `chaos`). See [`chaos/README.md`](chaos/README.md). |
 | `.github/workflows/ci.yml` | Lint + tests for api and worker, contract validation, compose smoke test. |
 
 ## Prerequisites
@@ -66,7 +66,7 @@ Tests start their own Postgres and Kafka (with the topics from `topics.txt`) wit
 |---|---|---|
 | `POST /courses` | Bearer, header `Idempotency-Key` (kept 24h) | Body `{"topic": "..."}`. Returns `202 {jobId, courseId, deduplicated}`. Equivalent topics share one course; a failed course is retried by the next request. |
 | `GET /courses/{id}` | Bearer, enrolled users | Course structure, lesson summaries, and `currentJobId` (the job to follow) |
-| `GET /lessons/{id}` | Bearer, enrolled users | One lesson with its content (`contracts/llm/lesson-content`) |
+| `GET /lessons/{id}` | Bearer, enrolled users | One lesson with its content (`contracts/llm/lesson-content`) and `generatedBy` (`{provider, model}` whose output was accepted; null until SUCCEEDED) |
 | `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts (`doneLessons` succeeded, `failedLessons` failed); `error` says why a job failed or is PARTIAL. A running job with no progress for 1 hour (`TTL_JOB_MAX_AGE`; nothing since relay publish, the outline or the last lesson result for that long, or, while still QUEUED, created that long ago) is failed with `TIMED_OUT` when read, so a lost lesson result cannot leave it running forever. |
 | `GET /jobs/{id}/events` | Bearer, requester or enrolled users | SSE progress stream, see below |
 | `POST /admin/dlq/replay` | Bearer with the `admin:dlq` permission | Re-publishes dead-lettered records to their source topic. Query: `jobId` (optional), `topic` (one source or `.dlq` topic; all four if omitted), `dryRun` (**default `true`**: report only). See [Reliability](#reliability). |
@@ -97,6 +97,7 @@ curl -N -H "Authorization: Bearer $TOKEN" localhost:8080/jobs/<jobId>/events
 - **Worker retries and repair.** A task (one outline or one lesson) gets up to `MAX_ATTEMPTS` attempts (default 3). An attempt is one generate call plus, if the output fails schema or semantic validation, one repair call. Retryable failures (retryable provider errors, 429, invalid output) back off from `RETRY_BASE_DELAY` doubling to `RETRY_MAX_DELAY` with full jitter; terminal ones (safety blocks, non-retryable provider errors, the task timeout) end the task at once. A task that still fails publishes its FAILED result **and** a copy of the task on `<topic>.dlq`.
 - **DLQ headers.** Every record on the four `.dlq` topics, from the worker or the API, carries `error_class`, `error_message`, `attempts`, `first_failed_at` and its provenance `source_topic`, `source_partition`, `source_offset`. The API's consumers retry a record 3 times (500 ms backoff, doubling) before dead-lettering it; invalid or unknown-version events go straight to the DLQ.
 - **Replay** (`POST /admin/dlq/replay`). Each record is replayed at most once (recorded in `dlq_replays`, V5) and through the outbox, in one transaction per record. Results (`course.outlined`, `lesson.completed`) are re-published as they are; the API's conditional updates ignore stale ones. `course.requested` is replayed only while its job is QUEUED or OUTLINING. `lesson.requested` is replayed only while the lesson is still QUEUED at the record's revision, and counts as one more delivery; a lesson already reported FAILED is not reopened (that is what regenerate will be for). **Replay respects the attempt bound** (`TTL_SWEEPER_MAX_ATTEMPTS`, 3), so a poisoned record cannot loop DLQ → source → DLQ: replays are counted per envelope `eventId` (which survives every hop, while each re-dead-lettering gets a new offset), and an event is replayed only while `1 + replays` is below the bound; a `course.requested` also stops at envelope `attempt` 3, and a `lesson.requested` once the lesson has had 3 deliveries (sweeper re-enqueues included). Such records are reported as `EXHAUSTED`. The response lists every matching record with what was done and why. Admin access is the Auth0 RBAC permission `admin:dlq` in the token's `permissions` claim (turn on "Add Permissions in the Access Token" for the API).
+- **Failover and circuit breakers.** The worker calls the providers in `LLM_PROVIDERS` order, each behind its own breaker: `BREAKER_FAILURES` consecutive failures open it for `BREAKER_OPEN_FOR`, then one probe call closes or reopens it. While the primary's breaker is open, calls go to the next provider. A daily quota (Gemini's `PerDay` quota; Groq once every model is out) holds the breaker open until it resets, and the same call moves on at once; so does a rejected request (bad key). A retry tries a provider that has not failed since its last success first, so even a lone task fails over after one failed attempt. When every breaker is open, a call waits within its task timeout instead of failing. Metrics: `ttl_worker_breaker_state`, `ttl_worker_breaker_transitions_total`, `ttl_worker_failovers_total{from,to,reason}`, `ttl_worker_served_total{kind,provider,model}`, `ttl_worker_model_cooldowns_total`. Each lesson stores the provider and model that served it (`generatedBy`).
 - **Stuck-lesson sweeper.** Every `TTL_SWEEPER_INTERVAL` (60 s), a lesson of a GENERATING job that has been QUEUED with no result for `TTL_SWEEPER_QUEUED_TIMEOUT` (10 min) is re-enqueued with its attempt count raised, until it has had `TTL_SWEEPER_MAX_ATTEMPTS` (3) deliveries; then it is FAILED (`TIMED_OUT`) and counted like a worker's FAILED result, so the job still finishes. The clock runs from when the lesson was (re-)enqueued, so keep the timeout above the longest Kafka backlog you expect. Safe on several API replicas (`FOR UPDATE SKIP LOCKED`, conditional updates).
 
 ### 3. Run the worker
@@ -114,9 +115,13 @@ golangci-lint run ./...              # needs golangci-lint v2
 |---|---|---|
 | `PORT` | `8081` | Listen port |
 | `CONTRACTS_DIR` | `../contracts` | Schemas; startup fails if any is missing or invalid |
-| `LLM_PROVIDER` | `fake` | `fake` or `gemini` |
+| `LLM_PROVIDERS` | `fake` (or `LLM_PROVIDER`) | The failover chain, primary first: `gemini,groq` for real use. `fake` may repeat (`fake,fake`) for failover tests; the second fake reports model `fake-2`. |
+| `BREAKER_FAILURES`, `BREAKER_OPEN_FOR` | `5`, `30s` | Consecutive failures that open a provider's circuit breaker, and how long it stays open before one probe call decides |
 | `GEMINI_API_KEY` | none | Required with `LLM_PROVIDER=gemini`. Use a key whose GCP project has no billing account. |
 | `GEMINI_MODEL` | `gemini-flash-lite-latest` | Flash-Lite has the most free-tier headroom (about 15 RPM / 500 requests a day; Flash about 5 RPM / 20 a day; Pro none). **Verify on the AI Studio rate limit page.** Set a concrete ID to pin a version; `usage.calls[].model` records the version that answered either way. |
+| `GROQ_API_KEY` | none | Required when `groq` is in the chain |
+| `GROQ_MODELS` | `openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b` | Tried in order; each has its own free-tier quota. A 429 sets a model aside (until its retry-after, or its daily window) and the call moves to the next. `qwen/qwen3.8-27b` is a Groq *preview* model. |
+| `GROQ_MAX_COMPLETION_TOKENS`, `GROQ_REASONING_EFFORT` | `8192`, `low` | Sent with every Groq call (Groq's own default of 1,024 tokens is too small for a lesson) |
 | `KAFKA_BROKERS` | `localhost:9092` | Seed brokers, comma-separated |
 | `KAFKA_GROUP` | `ttl-worker` | Consumer group |
 | `CONSUMER_CONCURRENCY` | `12` (fake), `1` (real providers) | Partitions processed at once; records within a partition are always in order. **Must be 1 with a real provider** until the rate limiter (Milestone 3): one record at a time keeps a course under the free-tier RPM. |
@@ -124,7 +129,7 @@ golangci-lint run ./...              # needs golangci-lint v2
 | `MAX_ATTEMPTS` | `3` | Attempts per task; each may include one repair call |
 | `RETRY_BASE_DELAY`, `RETRY_MAX_DELAY` | `2s`, `8s` | Backoff before attempts 2, 3, …: doubling from the base, capped, with full jitter |
 | `WORKER_VERSION` | `dev` | Reported in DLQ headers |
-| `FAKE_SEED`, `FAKE_LATENCY`, `FAKE_LATENCY_JITTER`, `FAKE_FAILURE_RATE`, `FAKE_INVALID_JSON_RATE` | `1`, `200ms`, `0`, `0`, `0` | Fake provider behaviour; outcomes are reproducible for a given seed, and each attempt rolls separately. Invalid JSON is truncated output, which exercises repair. |
+| `FAKE_SEED`, `FAKE_LATENCY`, `FAKE_LATENCY_JITTER`, `FAKE_FAILURE_RATE`, `FAKE_INVALID_JSON_RATE` | `1`, `200ms`, `0`, `0`, `0` | Fake provider behaviour; outcomes are reproducible for a given seed, and each attempt rolls separately. Invalid JSON is truncated output, which exercises repair. The rates take one value per fake in the chain (`1,0`: the primary is down), or one for all. |
 
 ### 4. Validate the contracts
 
@@ -188,3 +193,4 @@ docker run --rm -v "$PWD":/src -w /src/worker golangci/golangci-lint:v2.15.0 gol
 - **worker:** golangci-lint and `go test -race`.
 - **contracts:** fixture validation.
 - **compose:** brings up the full stack (with the e2e issuer) and fails unless every container reports healthy and `kafka-init` succeeded. It then checks `create-topics.sh` against the broker and runs the end-to-end test above.
+- **chaos:** the same stack with a second worker; runs `chaos/kill-worker.sh` (SIGKILL workers mid-generation, zero lost jobs) and `chaos/provider-outage.sh` (primary fails every call, the secondary carries the course).

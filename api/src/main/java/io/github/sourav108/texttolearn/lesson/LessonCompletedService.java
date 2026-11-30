@@ -88,7 +88,12 @@ public class LessonCompletedService {
       }
       changed =
           lessons.markSucceeded(
-              lessonId, courseId, revision, json.writeValueAsString(payload.path("content")), csv);
+              lessonId,
+              courseId,
+              revision,
+              json.writeValueAsString(payload.path("content")),
+              csv,
+              generatedBy(payload.path("usage")));
     } else {
       JsonNode error = payload.path("error");
       String message = error.path("message").asString("");
@@ -168,6 +173,22 @@ public class LessonCompletedService {
         p.doneLessons(),
         p.failedLessons());
     return Result.FINISHED;
+  }
+
+  /**
+   * The provider and model whose output was accepted: the last call with outcome OK. Earlier calls
+   * may be another provider's (rate limited, out of quota, or invalid output before a failover).
+   */
+  static LessonView.GeneratedBy generatedBy(JsonNode usage) {
+    LessonView.GeneratedBy found = null;
+    for (JsonNode call : usage.path("calls")) {
+      if ("OK".equals(call.path("outcome").asString(""))) {
+        found =
+            new LessonView.GeneratedBy(
+                call.path("provider").asString(), call.path("model").asString());
+      }
+    }
+    return found;
   }
 
   private static void logUsage(UUID jobId, UUID lessonId, JsonNode usage) {

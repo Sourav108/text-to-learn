@@ -67,6 +67,8 @@ type Failure struct {
 	// Retryable means the last error was retryable: the task failed because
 	// its attempts ran out. False means a terminal error ended it.
 	Retryable bool
+	// RetryAfter is the provider's hint for the next attempt (see llm.Error).
+	RetryAfter time.Duration
 	// FirstFailedAt is when the task's first attempt failed.
 	FirstFailedAt time.Time
 }
@@ -106,12 +108,16 @@ type Metrics interface {
 	Repair(kind string, ok bool)
 	// Retry records a failed attempt that will be retried, by error class.
 	Retry(kind, class string)
+	// Served records a task that succeeded, by the provider and model whose
+	// output was accepted (the share of lessons served by the failover).
+	Served(kind, provider, model string)
 }
 
 type noMetrics struct{}
 
-func (noMetrics) Repair(string, bool)  {}
-func (noMetrics) Retry(string, string) {}
+func (noMetrics) Repair(string, bool)           {}
+func (noMetrics) Retry(string, string)          {}
+func (noMetrics) Served(string, string, string) {}
 
 // Service orchestrates one provider.
 type Service struct {
@@ -248,7 +254,10 @@ func (s *Service) run(ctx context.Context, t task) (json.RawMessage, Usage, erro
 	for try := 1; ; try++ {
 		raw, f := s.attempt(ctx, rec, t, try)
 		if f == nil {
-			return raw, rec.usage(), nil
+			u := rec.usage()
+			last := u.Calls[len(u.Calls)-1] // the call whose output was accepted
+			s.metrics.Served(t.kind, last.Provider, last.Model)
+			return raw, u, nil
 		}
 		if firstFailed.IsZero() {
 			firstFailed = s.now()
@@ -259,7 +268,8 @@ func (s *Service) run(ctx context.Context, t task) (json.RawMessage, Usage, erro
 			return nil, f.Usage, f
 		}
 		s.metrics.Retry(t.kind, f.Class)
-		if err := s.sleep(ctx, s.retry.Backoff(try, s.roll())); err != nil {
+		// A provider's retry-after is a floor: retrying sooner only fails again.
+		if err := s.sleep(ctx, max(s.retry.Backoff(try, s.roll()), f.RetryAfter)); err != nil {
 			timeout := &Failure{
 				Class: ClassTimeout, Attempts: try, FirstFailedAt: firstFailed, Usage: rec.usage(),
 				Msg: fmt.Sprintf("%s: timed out waiting to retry after %d attempts; last error %s: %s", t.kind, try, f.Class, f.Msg),
@@ -301,6 +311,9 @@ func (s *Service) attempt(ctx context.Context, rec *recorder, t task, try int) (
 // retryable *Failure classed by what failed.
 func (s *Service) check(rec *recorder, res llm.Result, t task, what string) (json.RawMessage, *Failure) {
 	call := res.Call
+	for _, c := range res.Earlier {
+		rec.add(c)
+	}
 	invalid := func(outcome llm.Outcome, class, msg string) (json.RawMessage, *Failure) {
 		call.Outcome = outcome
 		rec.add(call)
@@ -333,6 +346,9 @@ func (s *Service) check(rec *recorder, res llm.Result, t task, what string) (jso
 func (s *Service) callFailure(ctx context.Context, rec *recorder, what string, err error) *Failure {
 	e, isLLM := llm.AsError(err)
 	if isLLM {
+		for _, c := range e.Earlier {
+			rec.add(c)
+		}
 		rec.add(e.Call)
 	}
 	switch {
@@ -348,8 +364,13 @@ func (s *Service) callFailure(ctx context.Context, rec *recorder, what string, e
 			class = ClassRateLimited
 		case llm.OutcomeSafety:
 			class = ClassSafety
+		case llm.OutcomeInvalidSchema:
+			class = ClassInvalidSchema // the provider's own schema check rejected the output
 		}
-		return &Failure{Class: class, Msg: what + ": " + err.Error(), Retryable: e.Retryable && class != ClassSafety}
+		return &Failure{
+			Class: class, Msg: what + ": " + err.Error(),
+			Retryable: e.Retryable && class != ClassSafety, RetryAfter: e.RetryAfter,
+		}
 	default:
 		return &Failure{Class: ClassInternal, Msg: what + ": " + err.Error()}
 	}

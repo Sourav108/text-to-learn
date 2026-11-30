@@ -165,16 +165,24 @@ services:
     mem_limit: 256m
     environment:
       GOMEMLIMIT: 200MiB
-      # fake by default (no API key needed). For real calls set LLM_PROVIDER=gemini and
-      # GEMINI_API_KEY in deploy/compose/.env (git-ignored). GEMINI_MODEL is optional:
-      # empty means gemini-flash-lite-latest (the free tier's highest limits).
+      # The provider chain, primary first; fake by default (no API key needed). For real
+      # calls set LLM_PROVIDERS=gemini,groq with GEMINI_API_KEY and GROQ_API_KEY in
+      # deploy/compose/.env (git-ignored). GEMINI_MODEL and GROQ_MODELS are optional:
+      # empty means gemini-flash-lite-latest, and gpt-oss-120b, qwen3.8-27b, gpt-oss-20b.
       # Real providers always consume one record at a time (CONSUMER_CONCURRENCY=1) until
       # the rate limiter; the fake provider defaults to 12 partitions at once.
-      LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+      LLM_PROVIDERS: ${LLM_PROVIDERS:-${LLM_PROVIDER:-fake}}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODELS: ${GROQ_MODELS:-}
+      # Circuit breaker per provider (empty = 5 consecutive failures open it for 30s).
+      BREAKER_FAILURES: ${BREAKER_FAILURES:-}
+      BREAKER_OPEN_FOR: ${BREAKER_OPEN_FOR:-}
       FAKE_LATENCY: ${FAKE_LATENCY:-200ms}
       # Fault injection (0..1): provider failures, and truncated JSON (which triggers repair).
+      # One value per fake in LLM_PROVIDERS (or one for all): fake,fake with "1,0" is an
+      # outage of the primary.
       FAKE_FAILURE_RATE: ${FAKE_FAILURE_RATE:-}
       FAKE_INVALID_JSON_RATE: ${FAKE_INVALID_JSON_RATE:-}
       # Retries per task (empty = 3, with 2s/4s/8s backoff and full jitter).

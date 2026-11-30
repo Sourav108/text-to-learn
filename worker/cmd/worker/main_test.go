@@ -153,3 +153,12 @@ func TestBuildWiresGeminiWithoutCallingIt(t *testing.T) {
 	}
 	a.consumer.Close()
 }
+
+func TestBuildWiresGeminiThenGroqWithoutCallingThem(t *testing.T) {
+	cfg := testConfig(t, map[string]string{"LLM_PROVIDERS": "gemini,groq", "GEMINI_API_KEY": "k", "GROQ_API_KEY": "q"})
+	a, err := build(cfg, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.consumer.Close()
+}

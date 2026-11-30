@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Purpose of a call, as recorded in usage (contracts/events/common llmCall.purpose).
@@ -112,6 +113,10 @@ type Call struct {
 type Result struct {
 	Raw  []byte
 	Call Call
+	// Earlier are calls made inside this one before Call, which did not
+	// produce the result: a model or provider that was rate limited or out of
+	// quota before another served. Recorded in usage like any other call.
+	Earlier []Call
 }
 
 // Provider is one LLM backend.
@@ -129,6 +134,28 @@ type Error struct {
 	Retryable bool
 	Msg       string
 	Call      Call
+	// RetryAfter, if positive, is how long the provider asked to wait (a
+	// rate limit's retry-after), so a retry sooner is wasted.
+	RetryAfter time.Duration
+	// Quota means a daily quota is used up (every model, for a provider with
+	// several): the provider cannot serve until RetryAfter has passed, so the
+	// failover chain trips its breaker until then and moves on.
+	Quota bool
+	// Earlier are calls made before Call inside the same request (see Result).
+	Earlier []Call
+}
+
+// Counts reports whether the error counts against the provider's circuit
+// breaker: outages, rate limits and rejected requests do; a safety block or
+// output that failed the provider's own schema check says nothing about the
+// provider's health.
+func (e *Error) Counts() bool {
+	switch e.Outcome {
+	case OutcomeSafety, OutcomeInvalidSyntax, OutcomeInvalidSchema, OutcomeInvalidSemantic:
+		return false
+	default:
+		return true
+	}
 }
 
 func (e *Error) Error() string {

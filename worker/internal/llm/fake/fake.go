@@ -29,6 +29,9 @@ type Config struct {
 	FailureRate float64
 	// InvalidJSONRate is the probability [0,1] that a successful call returns truncated JSON.
 	InvalidJSONRate float64
+	// Model is recorded in usage (default "fake-1"); a second fake in a
+	// failover chain is "fake-2", so usage shows which one served.
+	Model string
 }
 
 // Provider implements llm.Provider without any network.
@@ -39,6 +42,9 @@ type Provider struct {
 
 // New returns a fake provider.
 func New(cfg Config) *Provider {
+	if cfg.Model == "" {
+		cfg.Model = "fake-1"
+	}
 	return &Provider{cfg: cfg, sleep: sleepCtx}
 }
 
@@ -107,7 +113,7 @@ func (p *Provider) call(ctx context.Context, purpose llm.Purpose, key, promptTex
 	call := llm.Call{
 		Purpose:      purpose,
 		Provider:     Name,
-		Model:        "fake-1",
+		Model:        p.cfg.Model,
 		PromptTokens: len(promptText) / 4,
 		LatencyMs:    time.Since(start).Milliseconds(),
 		Outcome:      llm.OutcomeOK,

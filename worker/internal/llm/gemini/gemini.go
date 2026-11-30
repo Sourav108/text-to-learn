@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	_ "time/tzdata" // America/Los_Angeles for the daily quota reset, in any image
 
 	"github.com/Sourav108/text-to-learn/worker/internal/contracts"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm"
@@ -53,6 +54,15 @@ type Config struct {
 	Model   string
 	BaseURL string
 	Client  *http.Client
+	// Now is the clock (time.Now if nil).
+	Now func() time.Time
+}
+
+func (c Config) now() time.Time {
+	if c.Now == nil {
+		return time.Now()
+	}
+	return c.Now()
 }
 
 // Provider implements llm.Provider for Gemini.
@@ -161,7 +171,50 @@ type apiError struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 		Status  string `json:"status"`
+		Details []struct {
+			Type       string `json:"@type"`
+			Violations []struct {
+				QuotaID string `json:"quotaId"`
+			} `json:"violations"`
+			RetryDelay string `json:"retryDelay"`
+		} `json:"details"`
 	} `json:"error"`
+}
+
+// quotaReset is where Gemini's daily quotas reset: midnight Pacific time
+// (PLAN.md's assumption; verify on the AI Studio rate limit page).
+var quotaReset = mustLoad("America/Los_Angeles")
+
+func mustLoad(name string) *time.Location {
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		panic(err)
+	}
+	return loc
+}
+
+// rateLimit reads a 429: whether a daily quota is used up (a QuotaFailure
+// violation on a PerDay quota), and how long to wait: until the next
+// midnight Pacific for a daily quota, else the RetryInfo delay.
+func rateLimit(ae apiError, now time.Time) (daily bool, wait time.Duration) {
+	for _, d := range ae.Error.Details {
+		for _, v := range d.Violations {
+			if strings.Contains(v.QuotaID, "PerDay") {
+				daily = true
+			}
+		}
+		if d.RetryDelay != "" {
+			if w, err := time.ParseDuration(d.RetryDelay); err == nil {
+				wait = w
+			}
+		}
+	}
+	if daily {
+		local := now.In(quotaReset)
+		midnight := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, quotaReset)
+		wait = midnight.Sub(now)
+	}
+	return daily, wait
 }
 
 var safetyFinish = map[string]bool{"SAFETY": true, "PROHIBITED_CONTENT": true, "BLOCKLIST": true, "SPII": true}
@@ -205,7 +258,12 @@ func (p *Provider) generate(ctx context.Context, purpose llm.Purpose, text strin
 		msg := fmt.Sprintf("HTTP %d %s: %s", resp.StatusCode, ae.Error.Status, ae.Error.Message)
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
-			return fail(call, llm.OutcomeRateLimited, true, msg)
+			daily, wait := rateLimit(ae, p.cfg.now())
+			call.Outcome = llm.OutcomeRateLimited
+			return llm.Result{}, &llm.Error{
+				Outcome: llm.OutcomeRateLimited, Retryable: !daily, Quota: daily, RetryAfter: wait,
+				Msg: "gemini: " + msg, Call: call,
+			}
 		case resp.StatusCode >= 500:
 			return fail(call, llm.OutcomeError, true, msg)
 		default:

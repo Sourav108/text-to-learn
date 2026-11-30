@@ -157,3 +157,61 @@ func TestTypedEnumsAddAStringType(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+var strictMode = Profile{Name: "strict", Keywords: map[string]bool{"description": true}, AnyOf: true, Strict: true}
+
+func TestStrictListsEveryPropertyAsRequiredAndMakesOptionalOnesNullable(t *testing.T) {
+	in := parse(t, `{"type":"object","additionalProperties":false,"required":["b"],
+		"properties":{
+			"b":{"type":"string"},
+			"a":{"type":"integer","minimum":1},
+			"c":{"enum":["x","y"]},
+			"d":{"oneOf":[{"type":"string"},{"type":"integer"}]},
+			"e":{"type":"object","properties":{"f":{"type":"string"}}}}}`)
+
+	out, changes, err := Derive(in, strictMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"additionalProperties":false,"properties":{` +
+		`"a":{"type":["integer","null"]},` +
+		`"b":{"type":"string"},` +
+		`"c":{"enum":["x","y",null]},` +
+		`"d":{"anyOf":[{"type":"string"},{"type":"integer"},{"type":"null"}]},` +
+		`"e":{"additionalProperties":false,"properties":{"f":{"type":["string","null"]}},"required":["f"],"type":["object","null"]}},` +
+		`"required":["b","a","c","d","e"],"type":"object"}`
+	if got := marshal(t, out); got != want {
+		t.Fatalf("derived\n got %s\nwant %s", got, want)
+	}
+	var got []string
+	for _, c := range changes {
+		got = append(got, c.String())
+	}
+	joined := strings.Join(got, "|")
+	for _, w := range []string{
+		"rewritten required at /properties/a: optional property listed as required and made nullable (strict mode)",
+		"rewritten required at /properties/e/properties/f: optional property listed as required and made nullable (strict mode)",
+		"dropped minimum at /properties/a",
+	} {
+		if !strings.Contains(joined, w) {
+			t.Errorf("changes %v\nmissing %q", got, w)
+		}
+	}
+	if strings.Contains(joined, "additionalProperties at /:") {
+		t.Errorf("additionalProperties:false is already strict, but a change was reported: %v", got)
+	}
+}
+
+func TestStrictClosesObjectsThatAllowedExtraProperties(t *testing.T) {
+	in := parse(t, `{"type":"object","required":["a"],"properties":{"a":{"type":"string"}},"additionalProperties":true}`)
+	out, changes, err := Derive(in, strictMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["additionalProperties"] != false {
+		t.Fatalf("additionalProperties = %v, want false", out["additionalProperties"])
+	}
+	if len(changes) != 1 || changes[0].String() != "rewritten additionalProperties at /: set to false (strict mode requires it)" {
+		t.Fatalf("changes %v", changes)
+	}
+}

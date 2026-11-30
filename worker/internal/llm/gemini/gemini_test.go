@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Sourav108/text-to-learn/worker/internal/contracts"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm"
@@ -199,6 +200,35 @@ func TestMapsFailures(t *testing.T) {
 				t.Fatal("API key leaked into the error message")
 			}
 		})
+	}
+}
+
+func TestADailyQuotaIsAQuotaErrorUntilMidnightPacific(t *testing.T) {
+	daily := `{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED",
+		"details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[
+			{"quotaMetric":"generativelanguage.googleapis.com/generate_content_free_tier_requests",
+			 "quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]},
+			{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"34s"}]}}`
+	perMinute := strings.Replace(daily, "PerDay", "PerMinute", 1)
+
+	// 2026-11-30 20:00 UTC is 12:00 Pacific (PST, UTC-8): 12h to the reset.
+	now := time.Date(2026, 11, 30, 20, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		reply      string
+		quota      bool
+		retryAfter time.Duration
+	}{{daily, true, 12 * time.Hour}, {perMinute, false, 34 * time.Second}} {
+		srv := server(t, 429, tc.reply, &capture{})
+		p, _, err := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL, Now: func() time.Time { return now }}, set(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = p.GenerateLesson(context.Background(), llm.LessonRequest{LessonTitle: "t"})
+		e, ok := llm.AsError(err)
+		if !ok || e.Quota != tc.quota || e.Retryable == tc.quota || e.RetryAfter != tc.retryAfter ||
+			e.Outcome != llm.OutcomeRateLimited {
+			t.Fatalf("got %+v, want quota %v retryAfter %v", err, tc.quota, tc.retryAfter)
+		}
 	}
 }
 
