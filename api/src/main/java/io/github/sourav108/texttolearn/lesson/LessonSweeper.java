@@ -107,7 +107,7 @@ public class LessonSweeper {
 
   private boolean requeue(StaleLesson l) {
     var task = lessons.task(l.id());
-    var attempt = lessons.requeue(l.id(), l.revision());
+    var attempt = lessons.requeue(l.id(), l.revision(), props.maxAttempts());
     if (task.isEmpty() || attempt.isEmpty()) {
       return false;
     }

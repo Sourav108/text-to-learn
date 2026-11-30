@@ -111,19 +111,23 @@ public class LessonRepository {
 
   /**
    * One more delivery of a QUEUED lesson: {@code attempts + 1}, and {@code queued_at} restarts the
-   * sweeper's clock. Conditional on QUEUED at {@code revision}.
+   * sweeper's clock. Conditional on QUEUED at {@code revision} and on {@code attempts <
+   * maxAttempts}, so no caller (sweeper or replay) can deliver a lesson more than {@code
+   * maxAttempts} times.
    *
-   * @return the new attempt count, or empty if the lesson has moved on
+   * @return the new attempt count, or empty if the lesson has moved on or used its attempts
    */
-  public Optional<Integer> requeue(UUID lessonId, int revision) {
+  public Optional<Integer> requeue(UUID lessonId, int revision, int maxAttempts) {
     return jdbc.sql(
             """
             UPDATE lessons SET attempts = attempts + 1, queued_at = now(), updated_at = now()
             WHERE id = :id AND revision = :revision AND status = 'QUEUED'
+              AND attempts < :max
             RETURNING attempts
             """)
         .param("id", lessonId)
         .param("revision", revision)
+        .param("max", maxAttempts)
         .query(Integer.class)
         .optional();
   }
@@ -157,10 +161,10 @@ public class LessonRepository {
   }
 
   /** A lesson's status and revision, and the course it belongs to. */
-  public record State(UUID courseId, String status, int revision) {}
+  public record State(UUID courseId, String status, int revision, int attempts) {}
 
   public Optional<State> state(UUID lessonId) {
-    return jdbc.sql("SELECT course_id, status, revision FROM lessons WHERE id = :id")
+    return jdbc.sql("SELECT course_id, status, revision, attempts FROM lessons WHERE id = :id")
         .param("id", lessonId)
         .query(State.class)
         .optional();

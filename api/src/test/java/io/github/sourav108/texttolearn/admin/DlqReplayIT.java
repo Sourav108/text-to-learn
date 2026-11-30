@@ -11,6 +11,7 @@ import io.github.sourav108.texttolearn.support.KafkaTestClient;
 import io.github.sourav108.texttolearn.support.TestJwts;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -77,14 +78,35 @@ class DlqReplayIT {
   }
 
   private static JsonNode itemAt(JsonNode report, RecordMetadata at) {
+    return itemAt(report, at.topic(), at.partition(), at.offset());
+  }
+
+  private static JsonNode itemAt(JsonNode report, ConsumerRecord<?, ?> at) {
+    return itemAt(report, at.topic(), at.partition(), at.offset());
+  }
+
+  private static JsonNode itemAt(JsonNode report, String topic, int partition, long offset) {
     for (JsonNode item : report.get("records")) {
-      if (item.get("dlqTopic").asString().equals(at.topic())
-          && item.get("partition").asInt() == at.partition()
-          && item.get("offset").asLong() == at.offset()) {
+      if (item.get("dlqTopic").asString().equals(topic)
+          && item.get("partition").asInt() == partition
+          && item.get("offset").asLong() == offset) {
         return item;
       }
     }
-    throw new AssertionError("no item for " + at + " in " + report);
+    throw new AssertionError(
+        "no item for " + topic + "/" + partition + "@" + offset + " in " + report);
+  }
+
+  /** The {@code count} records on {@code dlq} that carry {@code eventId}, oldest first. */
+  private List<ConsumerRecord<String, String>> dlqRecordsOf(String dlq, String eventId, int count) {
+    return kafka.await(dlq, r -> r.value().contains(eventId), count, TIMEOUT);
+  }
+
+  private int replaysOf(String eventId) {
+    return jdbc.sql("SELECT count(*) FROM dlq_replays WHERE event_id = :e::uuid")
+        .param("e", eventId)
+        .query(Integer.class)
+        .single();
   }
 
   private String lesson(UUID id) {
@@ -243,6 +265,96 @@ class DlqReplayIT {
                 .query(Integer.class)
                 .single())
         .isZero();
+  }
+
+  /**
+   * A poisoned result (a content version this API cannot store) is dead-lettered by the API itself
+   * every time it is replayed, each time at a new offset. Replay must stop after max-attempts (3)
+   * deliveries of the event, the original plus two replays, however often it is called.
+   */
+  @Test
+  void aPoisonedRecordStopsLoopingDlqToSourceOnceItsAttemptsAreUsed() {
+    UUID lesson = course.lessons().get(5);
+    ObjectNode poison = course.succeeded(json, lesson);
+    ((ObjectNode) poison.get("payload")).put("contentSchemaVersion", 99);
+    String eventId = poison.get("eventId").asString();
+    String dlq = Topics.dlq(Topics.LESSON_COMPLETED);
+    deadLetter(
+        Topics.LESSON_COMPLETED, course.courseId().toString(), json.writeValueAsString(poison));
+
+    // Delivery 2: replayed, and the API's consumer dead-letters it again at a new offset.
+    List<ConsumerRecord<String, String>> dead = dlqRecordsOf(dlq, eventId, 1);
+    assertThat(itemAt(replayJob(false), dead.get(0)).get("action").asString())
+        .isEqualTo("REPLAYED");
+    dead = dlqRecordsOf(dlq, eventId, 2);
+    assertThat(KafkaTestClient.header(dead.get(1), "consumer")).isEqualTo("api");
+
+    // Delivery 3: the new DLQ record is replayed once more, and dead-lettered again.
+    JsonNode second = replayJob(false);
+    assertThat(itemAt(second, dead.get(0)).get("action").asString()).isEqualTo("ALREADY_REPLAYED");
+    assertThat(itemAt(second, dead.get(1)).get("action").asString()).isEqualTo("REPLAYED");
+    dead = dlqRecordsOf(dlq, eventId, 3);
+
+    // Attempts used: the third DLQ record is never replayed, by a dry run or a real one.
+    for (boolean dryRun : new boolean[] {true, false, false}) {
+      JsonNode item = itemAt(replayJob(dryRun), dead.get(2));
+      assertThat(item.get("action").asString()).isEqualTo("EXHAUSTED");
+      assertThat(item.get("reason").asString()).contains(eventId).contains("3 deliveries (max 3)");
+    }
+    assertThat(replaysOf(eventId)).isEqualTo(2);
+    assertThat(lesson(lesson)).isEqualTo("QUEUED:1");
+  }
+
+  @Test
+  void aTaskIsNotReplayedOnceItsLessonHasUsedItsAttempts() {
+    UUID lesson = course.lessons().get(6);
+    String task = json.writeValueAsString(course.requested(json, lesson));
+    String eventId = json.readTree(task).get("eventId").asString();
+
+    // The worker dead-letters the task after each delivery; two replays, then the bound.
+    RecordMetadata first = deadLetter(Topics.LESSON_REQUESTED, lesson.toString(), task);
+    assertThat(itemAt(replayJob(false), first).get("action").asString()).isEqualTo("REPLAYED");
+    RecordMetadata second = deadLetter(Topics.LESSON_REQUESTED, lesson.toString(), task);
+    assertThat(itemAt(replayJob(false), second).get("action").asString()).isEqualTo("REPLAYED");
+    assertThat(lesson(lesson)).isEqualTo("QUEUED:3");
+    RecordMetadata third = deadLetter(Topics.LESSON_REQUESTED, lesson.toString(), task);
+    assertThat(itemAt(replayJob(false), third).get("action").asString()).isEqualTo("EXHAUSTED");
+    assertThat(lesson(lesson)).isEqualTo("QUEUED:3");
+    assertThat(replaysOf(eventId)).isEqualTo(2);
+
+    // A different event for the same lesson (e.g. the sweeper's re-enqueue) is bound by the
+    // lesson's own delivery count, which the sweeper's re-enqueues also raise.
+    RecordMetadata fresh =
+        deadLetter(
+            Topics.LESSON_REQUESTED,
+            lesson.toString(),
+            json.writeValueAsString(course.requested(json, lesson)));
+    JsonNode item = itemAt(replayJob(false), fresh);
+    assertThat(item.get("action").asString()).isEqualTo("EXHAUSTED");
+    assertThat(item.get("reason").asString()).contains("the lesson has had 3 deliveries");
+    assertThat(lesson(lesson)).isEqualTo("QUEUED:3");
+  }
+
+  @Test
+  void anOutlineTaskIsNotReplayedPastMaxAttempts() {
+    jdbc.sql("UPDATE jobs SET status = 'OUTLINING' WHERE id = :j")
+        .param("j", course.jobId())
+        .update();
+    ObjectNode atTwo = course.fixture(json, "course.requested").put("attempt", 2);
+    ObjectNode atThree = course.fixture(json, "course.requested").put("attempt", 3);
+    RecordMetadata two =
+        deadLetter(
+            Topics.COURSE_REQUESTED, course.courseId().toString(), json.writeValueAsString(atTwo));
+    RecordMetadata three =
+        deadLetter(
+            Topics.COURSE_REQUESTED,
+            course.courseId().toString(),
+            json.writeValueAsString(atThree));
+
+    JsonNode report = replayJob(true);
+    assertThat(itemAt(report, two).get("action").asString()).isEqualTo("WOULD_REPLAY");
+    assertThat(itemAt(report, three).get("action").asString()).isEqualTo("EXHAUSTED");
+    assertThat(itemAt(report, three).get("reason").asString()).contains("attempt 3 (max 3)");
   }
 
   @Test

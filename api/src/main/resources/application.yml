@@ -74,6 +74,7 @@ ttl:
     # deliveries; then it is FAILED (TIMED_OUT). Measured from when it was (re-)enqueued, not from
     # when a worker took it: keep it above the longest expected Kafka backlog (see PLAN.md).
     queued-timeout: ${TTL_SWEEPER_QUEUED_TIMEOUT:PT10M}
+    # Also bounds DLQ replay: an event is not replayed once it has had this many deliveries.
     max-attempts: ${TTL_SWEEPER_MAX_ATTEMPTS:3}
     batch-size: 100
   dlq:
