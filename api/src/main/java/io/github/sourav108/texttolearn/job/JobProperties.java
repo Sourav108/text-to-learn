@@ -4,9 +4,9 @@ import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
- * {@code maxAge}: a job not finished this long after it was created is resolved as FAILED the next
- * time it is read (see {@link StaleJobGuard}). A bound on stuck jobs until the Milestone 3 sweeper,
- * not a replacement for it.
+ * {@code maxAge}: a running job with no progress for this long (no lesson result; before the first
+ * result, since its creation) is resolved as FAILED the next time it is read (see {@link
+ * StaleJobGuard}). A bound on stuck jobs until the Milestone 3 sweeper, not a replacement for it.
  */
 @ConfigurationProperties("ttl.jobs")
 public record JobProperties(Duration maxAge) {

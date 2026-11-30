@@ -109,21 +109,22 @@ public class JobRepository {
   }
 
   /**
-   * QUEUED, OUTLINING or GENERATING → FAILED if the job was created more than {@code maxAge} ago.
+   * QUEUED, OUTLINING or GENERATING → FAILED if the job has made no progress for {@code maxAge}: no
+   * lesson result for that long, or, before the first result, created that long ago.
    *
    * @return the job's course if this call failed it
    */
-  public Optional<UUID> failIfOlderThan(UUID jobId, Duration maxAge) {
+  public Optional<UUID> failIfNoProgressFor(UUID jobId, Duration maxAge) {
     return jdbc.sql(
             """
             UPDATE jobs SET status = 'FAILED', error = :error, finished_at = now()
             WHERE id = :id AND status IN ('QUEUED', 'OUTLINING', 'GENERATING')
-              AND created_at < now() - make_interval(secs => :seconds)
+              AND COALESCE(last_progress_at, created_at) < now() - make_interval(secs => :seconds)
             RETURNING course_id
             """)
         .param("id", jobId)
         .param("seconds", maxAge.toSeconds())
-        .param("error", "TIMED_OUT: not finished within " + maxAge + " of creation")
+        .param("error", "TIMED_OUT: no progress for " + maxAge)
         .query(UUID.class)
         .optional();
   }
@@ -140,9 +141,10 @@ public class JobRepository {
   }
 
   /**
-   * Counts one lesson result (succeeded or failed) for a GENERATING job of this course. Call only
-   * when the lesson's own conditional update changed a row, in the same transaction, so each lesson
-   * is counted once. Concurrent callers serialise on the job row.
+   * Counts one lesson result (succeeded or failed) for a GENERATING job of this course, and records
+   * it as the job's last progress (the stuck-job guard measures from it). Call only when the
+   * lesson's own conditional update changed a row, in the same transaction, so each lesson is
+   * counted once. Concurrent callers serialise on the job row.
    *
    * @return the counters after this result, or empty if the job is not GENERATING
    */
@@ -150,7 +152,8 @@ public class JobRepository {
     return jdbc.sql(
             """
             UPDATE jobs SET done_lessons = done_lessons + :done,
-                            failed_lessons = failed_lessons + :failed
+                            failed_lessons = failed_lessons + :failed,
+                            last_progress_at = now()
             WHERE id = :id AND course_id = :course AND kind = 'COURSE' AND status = 'GENERATING'
             RETURNING total_lessons, done_lessons, failed_lessons
             """)

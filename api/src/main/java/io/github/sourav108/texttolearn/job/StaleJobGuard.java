@@ -12,10 +12,12 @@ import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Bounds stuck jobs until the Milestone 3 sweeper. If a lesson result is lost, nothing would ever
- * finish its job; instead, a non-terminal job older than {@code ttl.jobs.max-age} (default 1h) is
- * resolved as FAILED when it is read: {@code GET /jobs/{id}}, {@code GET /jobs/{id}/events}, {@code
- * GET /courses/{id}}, and a {@code POST /courses} that would join it. Its course becomes FAILED
- * too, so the next request for the topic retries it.
+ * finish its job; instead, a non-terminal job that has made no progress for {@code
+ * ttl.jobs.max-age} (default 1h) is resolved as FAILED when it is read. Progress is its most recent
+ * lesson result ({@code last_progress_at}), or its creation before the first result, so a job that
+ * is slowly but steadily getting results is never timed out. The reads are {@code GET /jobs/{id}},
+ * {@code GET /jobs/{id}/events}, {@code GET /courses/{id}}, and a {@code POST /courses} that would
+ * join it. Its course becomes FAILED too, so the next request for the topic retries it.
  *
  * <p>There is no scheduler: a job nobody reads stays as it is. The transition is one conditional
  * UPDATE, so it is safe against a concurrent finish; a late lesson result for the failed job is
@@ -40,21 +42,21 @@ public class StaleJobGuard {
   }
 
   /**
-   * Fails {@code jobId} if it is still running and older than the max age. Joins the caller's
-   * transaction if there is one.
+   * Fails {@code jobId} if it is still running and has made no progress for the max age. Joins the
+   * caller's transaction if there is one.
    *
    * @return true if this call failed the job
    */
   @Transactional
   public boolean resolve(UUID jobId) {
-    Optional<UUID> courseId = jobs.failIfOlderThan(jobId, props.maxAge());
+    Optional<UUID> courseId = jobs.failIfNoProgressFor(jobId, props.maxAge());
     if (courseId.isEmpty()) {
       return false;
     }
     courses.markFailed(courseId.get());
     bus.publishAfterCommit(new JobEvent.StatusChanged(jobId));
     log.warn(
-        "job {} not finished within {} of creation: failed (course {})",
+        "job {} made no progress for {}: failed (course {})",
         jobId,
         props.maxAge(),
         courseId.get());

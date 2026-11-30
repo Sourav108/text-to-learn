@@ -207,6 +207,59 @@ class JobEventsIT {
   }
 
   @Test
+  void allLessonsFailedEndsTheStreamWithFailedAndNoDuplicates() {
+    worker.failAllLessons(norm);
+    String jobId = requestAndAwaitHeldLessons();
+    // Three failures land before the client connects: the snapshot must carry them, and the
+    // stream must not send them again.
+    worker.release(norm, 3);
+    Await.until(
+        "3 failures counted",
+        () -> api.body(api.get("/jobs/" + jobId, alice)).get("failedLessons").asInt() == 3);
+
+    try (SseClient stream = connect(jobId)) {
+      JsonNode snapshot = stream.next().json(json);
+      assertThat(snapshot.at("/job/status").asString()).isEqualTo("GENERATING");
+      assertThat(snapshot.at("/job/failedLessons").asInt()).isEqualTo(3);
+      Set<String> failedInSnapshot = new HashSet<>();
+      for (JsonNode lesson : snapshot.get("lessons")) {
+        if (lesson.get("status").asString().equals("FAILED")) {
+          failedInSnapshot.add(lesson.get("id").asString());
+        }
+      }
+      assertThat(failedInSnapshot).hasSize(3);
+
+      worker.release(norm, LESSONS);
+      Set<String> deltas = new HashSet<>();
+      for (int failed = 4; failed <= LESSONS; failed++) {
+        Event e = stream.next();
+        assertThat(e.name()).isEqualTo("lesson.failed");
+        JsonNode delta = e.json(json);
+        assertThat(delta.get("status").asString()).isEqualTo("FAILED");
+        assertThat(delta.get("failedLessons").asInt()).isEqualTo(failed);
+        assertThat(delta.get("doneLessons").asInt()).isZero();
+        String lessonId = delta.get("lessonId").asString();
+        assertThat(failedInSnapshot).as("already in the snapshot").doesNotContain(lessonId);
+        assertThat(deltas.add(lessonId)).as("sent twice: %s", lessonId).isTrue();
+      }
+
+      Event status = stream.next();
+      assertThat(status.name()).isEqualTo("job.status");
+      JsonNode finalState = status.json(json);
+      assertThat(finalState.at("/job/status").asString()).isEqualTo("FAILED");
+      assertThat(finalState.at("/job/failedLessons").asInt()).isEqualTo(LESSONS);
+      assertThat(finalState.at("/job/error").asString()).isEqualTo("all 9 lessons failed");
+      assertThat(finalState.get("lessons"))
+          .allSatisfy(l -> assertThat(l.get("status").asString()).isEqualTo("FAILED"));
+      Event finished = stream.next();
+      assertThat(finished.name()).isEqualTo("job.finished");
+      assertThat(finished.json(json).get("status").asString()).isEqualTo("FAILED");
+      assertThat(stream.awaitEnd()).as("events after job.finished").isEmpty();
+    }
+    Await.until("stream released", () -> streams.openCount() == 0);
+  }
+
+  @Test
   void duplicateResultsProduceNoDuplicateEvents() {
     worker.duplicateResults(norm);
     JsonNode body = api.body(api.postCourse(alice, UUID.randomUUID().toString(), topic));

@@ -65,8 +65,8 @@ ttl:
     retention: P7D          # published rows are deleted after this
     cleanup-interval: PT1H
   jobs:
-    # A job not finished this long after creation is failed when next read (stuck-job bound until
-    # the Milestone 3 sweeper; queue time counts, so keep it well above a busy day's backlog).
+    # A running job with no progress for this long (no lesson result; before the first result,
+    # since creation) is failed when next read: the stuck-job bound until the Milestone 3 sweeper.
     max-age: ${TTL_JOB_MAX_AGE:PT1H}
   sse:
     keep-alive: PT15S   # ': ping' after this much idle time (Cloudflare's idle timeout is longer)

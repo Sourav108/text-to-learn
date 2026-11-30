@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.UUID;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,8 +27,9 @@ import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 /**
- * The max-job-age guard: no worker answers these topics, so their jobs never finish on their own,
- * as when a lesson result is lost. The tests age the job instead of waiting an hour.
+ * The stuck-job guard (no progress for {@code ttl.jobs.max-age}): no worker answers these topics,
+ * so their jobs never finish on their own, as when a lesson result is lost. The tests age the job
+ * instead of waiting an hour.
  */
 @IntegrationTest
 class StaleJobIT {
@@ -73,13 +75,13 @@ class StaleJobIT {
   }
 
   @Test
-  void aJobPastTheMaxAgeIsFailedWhenRead() {
+  void aJobWithNoResultsCreatedLongerAgoThanTheMaxAgeIsFailedWhenRead() {
     age(props.maxAge().plusMinutes(1));
 
     JsonNode job = api.body(api.get("/jobs/" + jobId, alice));
 
     assertThat(job.get("status").asString()).isEqualTo("FAILED");
-    assertThat(job.get("error").asString()).startsWith("TIMED_OUT: not finished within PT1H");
+    assertThat(job.get("error").asString()).isEqualTo("TIMED_OUT: no progress for PT1H");
     assertThat(job.get("finishedAt").isNull()).isFalse();
     assertThat(stored("courses", courseId)).isEqualTo("FAILED");
   }
@@ -136,13 +138,83 @@ class StaleJobIT {
         .isEqualTo(retry.get("jobId").asString());
   }
 
-  @Test
-  void aLateLessonResultDoesNotReopenAnExpiredJob() throws IOException {
-    // Get the job to GENERATING with the outline fixture (10 lessons), then let it go stale.
+  /** Gets the job to GENERATING with the outline fixture (10 lessons); returns its lesson ids. */
+  private List<UUID> generating() throws IOException {
     kafka.await(Topics.COURSE_REQUESTED, r -> courseId.equals(r.key()), 1, TIMEOUT);
     ObjectNode outlined = fixture("course.outlined");
     kafka.produce(Topics.COURSE_OUTLINED, courseId, json.writeValueAsString(outlined));
     Await.until("job GENERATING", () -> "GENERATING".equals(stored("jobs", jobId)));
+    return jdbc.sql("SELECT id FROM lessons WHERE course_id = :c ORDER BY id")
+        .param("c", UUID.fromString(courseId))
+        .query(UUID.class)
+        .list();
+  }
+
+  /** Sends one SUCCEEDED lesson.completed and waits until the API has counted it. */
+  private void succeed(UUID lesson, int expectedDone) throws IOException {
+    ObjectNode completed = fixture("lesson.completed");
+    ((ObjectNode) completed.get("payload")).put("lessonId", lesson.toString());
+    kafka.produce(Topics.LESSON_COMPLETED, courseId, json.writeValueAsString(completed));
+    Await.until(
+        expectedDone + " lessons counted",
+        () ->
+            jdbc.sql("SELECT done_lessons FROM jobs WHERE id = :id")
+                    .param("id", UUID.fromString(jobId))
+                    .query(Integer.class)
+                    .single()
+                == expectedDone);
+  }
+
+  private void lastProgress(Duration ago) {
+    jdbc.sql(
+            "UPDATE jobs SET last_progress_at = now() - make_interval(secs => :secs)"
+                + " WHERE id = :id")
+        .param("secs", ago.toSeconds())
+        .param("id", UUID.fromString(jobId))
+        .update();
+  }
+
+  @Test
+  void aJobWithRecentResultsIsNotTimedOutEvenIfOlderThanTheMaxAge() throws IOException {
+    List<UUID> lessons = generating();
+    succeed(lessons.get(0), 1);
+    succeed(lessons.get(1), 2);
+    // Created long ago (e.g. it waited in a backlog), but its last result was just now.
+    age(props.maxAge().multipliedBy(3));
+    assertThat(
+            jdbc.sql(
+                    "SELECT last_progress_at > now() - interval '1 minute' FROM jobs WHERE id = :id")
+                .param("id", UUID.fromString(jobId))
+                .query(Boolean.class)
+                .single())
+        .as("the counter update records progress")
+        .isTrue();
+
+    JsonNode job = api.body(api.get("/jobs/" + jobId, alice));
+    assertThat(job.get("status").asString()).isEqualTo("GENERATING");
+    assertThat(job.get("doneLessons").asInt()).isEqualTo(2);
+    assertThat(api.body(api.get("/courses/" + courseId, alice)).get("status").asString())
+        .isEqualTo("GENERATING");
+  }
+
+  @Test
+  void aJobWhoseLastResultIsOlderThanTheMaxAgeIsTimedOut() throws IOException {
+    List<UUID> lessons = generating();
+    succeed(lessons.get(0), 1);
+    age(props.maxAge().multipliedBy(3));
+    lastProgress(props.maxAge().plusMinutes(1));
+
+    JsonNode job = api.body(api.get("/jobs/" + jobId, alice));
+
+    assertThat(job.get("status").asString()).isEqualTo("FAILED");
+    assertThat(job.get("error").asString()).isEqualTo("TIMED_OUT: no progress for PT1H");
+    assertThat(job.get("doneLessons").asInt()).isEqualTo(1);
+    assertThat(stored("courses", courseId)).isEqualTo("FAILED");
+  }
+
+  @Test
+  void aLateLessonResultDoesNotReopenAnExpiredJob() throws IOException {
+    generating();
     age(props.maxAge().plusMinutes(1));
     assertThat(api.body(api.get("/jobs/" + jobId, alice)).get("status").asString())
         .isEqualTo("FAILED");
