@@ -1,0 +1,183 @@
+{
+  "additionalProperties": false,
+  "description": "What the model must return for a lesson request. Self-contained (no $ref) so it can be adapted into provider structured-output schemas. Rules JSON Schema cannot express (e.g. no duplicate MCQ options) are semantic checks in the worker.",
+  "properties": {
+    "blocks": {
+      "items": {
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "level": {
+                "enum": [
+                  2,
+                  3
+                ],
+                "type": "integer"
+              },
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "heading"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "level",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "paragraph"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "language": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "code"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "language",
+              "code"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "callout"
+                ],
+                "type": "string"
+              },
+              "variant": {
+                "enum": [
+                  "info",
+                  "tip",
+                  "warning"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "variant",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "items": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ordered": {
+                "type": "boolean"
+              },
+              "type": {
+                "enum": [
+                  "list"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "ordered",
+              "items"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "type": "array"
+    },
+    "mcqs": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "answerIndex": {
+            "type": "integer"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "options": {
+            "description": "Exactly four options, so answerIndex can be bounded by the schema itself.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "question": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "question",
+          "options",
+          "answerIndex",
+          "explanation"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "objectives": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "title",
+    "objectives",
+    "blocks",
+    "mcqs"
+  ],
+  "type": "object"
+}

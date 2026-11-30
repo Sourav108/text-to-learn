@@ -106,9 +106,18 @@ type metrics struct {
 	mu      sync.Mutex
 	repairs map[bool]int
 	retries map[string]int
+	served  map[string]int
 }
 
-func newMetrics() *metrics { return &metrics{repairs: map[bool]int{}, retries: map[string]int{}} }
+func newMetrics() *metrics {
+	return &metrics{repairs: map[bool]int{}, retries: map[string]int{}, served: map[string]int{}}
+}
+
+func (m *metrics) Served(_, provider, model string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.served[provider+"/"+model]++
+}
 
 func (m *metrics) Repair(_ string, ok bool) {
 	m.mu.Lock()
@@ -413,5 +422,48 @@ func TestFakeProviderRatesDriveRetriesAndRepairs(t *testing.T) {
 	}
 	if m.retries[ClassProviderError] == 0 {
 		t.Fatalf("retries: %v", m.retries)
+	}
+}
+
+// A rate limit's retry-after is a floor under the jittered backoff, and calls
+// a provider made inside one request (Earlier) are recorded in usage.
+func TestRetryAfterIsAFloorAndEarlierCallsAreRecorded(t *testing.T) {
+	first := true
+	p := scripted{Provider: fake.New(fake.Config{Seed: 3}), lesson: func(r llm.Result) (llm.Result, error) {
+		if first {
+			first = false
+			c := r.Call
+			c.Outcome = llm.OutcomeRateLimited
+			return llm.Result{}, &llm.Error{
+				Outcome: llm.OutcomeRateLimited, Retryable: true, RetryAfter: 30 * time.Second, Msg: "429", Call: c,
+				Earlier: []llm.Call{{Purpose: llm.PurposeLesson, Provider: "groq", Model: "m-a", Outcome: llm.OutcomeRateLimited}},
+			}
+		}
+		r.Earlier = []llm.Call{{Purpose: llm.PurposeLesson, Provider: "gemini", Model: "g", Outcome: llm.OutcomeRateLimited}}
+		return r, nil
+	}}
+	m := newMetrics()
+	s := New(p, set(t), WithMetrics(m), WithRetry(RetryPolicy{MaxAttempts: 3, BaseDelay: 2 * time.Second, MaxDelay: 8 * time.Second}))
+	var slept []time.Duration
+	s.sleep = func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+	_, usage, err := s.Lesson(context.Background(), lessonReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(slept) != 1 || slept[0] != 30*time.Second {
+		t.Fatalf("slept %v, want the 30s retry-after, not the jittered 0-2s", slept)
+	}
+	var got []string
+	for _, c := range usage.Calls {
+		got = append(got, c.Provider+":"+string(c.Outcome))
+	}
+	if strings.Join(got, ",") != "groq:RATE_LIMITED,fake:RATE_LIMITED,gemini:RATE_LIMITED,fake:OK" {
+		t.Fatalf("usage %v", got)
+	}
+	if m.served["fake/fake-1"] != 1 {
+		t.Fatalf("served %v", m.served)
 	}
 }

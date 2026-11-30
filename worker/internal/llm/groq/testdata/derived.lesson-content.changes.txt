@@ -1,0 +1,41 @@
+dropped title at /
+dropped maxItems at /properties/blocks
+dropped minItems at /properties/blocks
+rewritten oneOf at /properties/blocks/items: as anyOf (branches may overlap)
+dropped maxLength at /properties/blocks/items/oneOf/0/properties/text
+dropped minLength at /properties/blocks/items/oneOf/0/properties/text
+rewritten const at /properties/blocks/items/oneOf/0/properties/type: as a one-value enum
+dropped maxLength at /properties/blocks/items/oneOf/1/properties/text
+dropped minLength at /properties/blocks/items/oneOf/1/properties/text
+rewritten const at /properties/blocks/items/oneOf/1/properties/type: as a one-value enum
+dropped maxLength at /properties/blocks/items/oneOf/2/properties/code
+dropped minLength at /properties/blocks/items/oneOf/2/properties/code
+dropped maxLength at /properties/blocks/items/oneOf/2/properties/language
+dropped minLength at /properties/blocks/items/oneOf/2/properties/language
+rewritten const at /properties/blocks/items/oneOf/2/properties/type: as a one-value enum
+dropped maxLength at /properties/blocks/items/oneOf/3/properties/text
+dropped minLength at /properties/blocks/items/oneOf/3/properties/text
+rewritten const at /properties/blocks/items/oneOf/3/properties/type: as a one-value enum
+dropped maxItems at /properties/blocks/items/oneOf/4/properties/items
+dropped minItems at /properties/blocks/items/oneOf/4/properties/items
+dropped maxLength at /properties/blocks/items/oneOf/4/properties/items/items
+dropped minLength at /properties/blocks/items/oneOf/4/properties/items/items
+rewritten const at /properties/blocks/items/oneOf/4/properties/type: as a one-value enum
+dropped maxItems at /properties/mcqs
+dropped minItems at /properties/mcqs
+dropped maximum at /properties/mcqs/items/properties/answerIndex
+dropped minimum at /properties/mcqs/items/properties/answerIndex
+dropped maxLength at /properties/mcqs/items/properties/explanation
+dropped minLength at /properties/mcqs/items/properties/explanation
+dropped maxItems at /properties/mcqs/items/properties/options
+dropped minItems at /properties/mcqs/items/properties/options
+dropped maxLength at /properties/mcqs/items/properties/options/items
+dropped minLength at /properties/mcqs/items/properties/options/items
+dropped maxLength at /properties/mcqs/items/properties/question
+dropped minLength at /properties/mcqs/items/properties/question
+dropped maxItems at /properties/objectives
+dropped minItems at /properties/objectives
+dropped maxLength at /properties/objectives/items
+dropped minLength at /properties/objectives/items
+dropped maxLength at /properties/title
+dropped minLength at /properties/title

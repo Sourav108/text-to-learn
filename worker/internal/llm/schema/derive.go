@@ -30,12 +30,18 @@ type Profile struct {
 	// AnyOf: unions are supported as anyOf. Without it, discriminated unions
 	// are flattened into one object.
 	AnyOf bool
-	// TypedEnums gives an enum without a type an explicit string type
-	// (Gemini rejects untyped enums).
+	// TypedEnums gives an enum without a type an explicit type: string for
+	// string enums, integer for integer ones (Gemini rejects untyped enums;
+	// strict mode is safest with every node typed).
 	TypedEnums bool
 	// PropertyOrdering adds a propertyOrdering list (required properties in
 	// contract order, then the rest sorted), which Gemini uses to order output.
 	PropertyOrdering bool
+	// Strict is OpenAI-style strict mode (Groq's constrained decoding): every
+	// object lists all its properties in required, optional ones made
+	// nullable, and has additionalProperties: false. A provider using it must
+	// drop the nulls it then returns for optional fields before validation.
+	Strict bool
 }
 
 // Change records one keyword that was rewritten or dropped.
@@ -139,6 +145,10 @@ func (d *deriver) node(in map[string]any, path string) (map[string]any, error) {
 			out["items"] = di
 		case k == "required":
 			out["required"] = v
+		case k == "additionalProperties" && d.p.Strict:
+			if v != false {
+				d.record(path, k, "rewritten", "set to false (strict mode requires it)")
+			}
 		case k == "const":
 			d.constant(out, v, at)
 		case k == "enum":
@@ -151,10 +161,19 @@ func (d *deriver) node(in map[string]any, path string) (map[string]any, error) {
 	}
 
 	if d.p.TypedEnums {
-		if values, ok := out["enum"].([]any); ok && allStrings(values) {
+		if values, ok := out["enum"].([]any); ok {
 			if _, typed := out["type"]; !typed {
-				out["type"] = d.typeName("string")
+				if allStrings(values) {
+					out["type"] = d.typeName("string")
+				} else if _, _, ints := integerBounds(values); ints {
+					out["type"] = d.typeName("integer")
+				}
 			}
+		}
+	}
+	if d.p.Strict {
+		if props, ok := out["properties"].(map[string]any); ok {
+			d.strict(out, props, path)
 		}
 	}
 	if d.p.PropertyOrdering {
@@ -163,6 +182,67 @@ func (d *deriver) node(in map[string]any, path string) (map[string]any, error) {
 		}
 	}
 	return out, nil
+}
+
+// strict lists every property in required (optional ones become nullable)
+// and closes the object.
+func (d *deriver) strict(out, props map[string]any, path string) {
+	required := map[string]bool{}
+	if req, ok := out["required"].([]any); ok {
+		for _, r := range req {
+			if name, ok := r.(string); ok {
+				required[name] = true
+			}
+		}
+	}
+	var optional []string
+	for name := range props {
+		if !required[name] {
+			optional = append(optional, name)
+		}
+	}
+	sort.Strings(optional)
+	for _, name := range optional {
+		child, _ := props[name].(map[string]any)
+		props[name] = nullable(child)
+		d.record(path+"/properties/"+name, "required", "rewritten",
+			"optional property listed as required and made nullable (strict mode)")
+	}
+	out["required"] = ordering(props, out["required"])
+	out["additionalProperties"] = false
+}
+
+// nullable returns a copy of s that also accepts null.
+func nullable(s map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range s {
+		out[k] = v
+	}
+	if branches, ok := out["anyOf"].([]any); ok {
+		out["anyOf"] = append(append([]any{}, branches...), map[string]any{"type": "null"})
+		return out
+	}
+	switch t := out["type"].(type) {
+	case string:
+		out["type"] = []any{t, "null"}
+	case []any:
+		if !containsValue(t, "null") {
+			out["type"] = append(append([]any{}, t...), "null")
+		}
+	}
+	if values, ok := out["enum"].([]any); ok && !containsValue(values, nil) {
+		out["enum"] = append(append([]any{}, values...), nil)
+	}
+	return out
+}
+
+func containsValue(list []any, v any) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *deriver) typeName(v any) any {

@@ -1,0 +1,61 @@
+{
+  "additionalProperties": false,
+  "description": "What the model must return for an outline request. Self-contained (no $ref) so it can be adapted into provider structured-output schemas. Module and lesson positions are their array order.",
+  "properties": {
+    "description": {
+      "type": "string"
+    },
+    "modules": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "lessons": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "title": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "title"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "objectives": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "videoQuery": {
+            "description": "Search phrase used for this module's single YouTube lookup.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "objectives",
+          "videoQuery",
+          "lessons"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "title",
+    "description",
+    "modules"
+  ],
+  "type": "object"
+}

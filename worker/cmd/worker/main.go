@@ -2,8 +2,9 @@
 //
 // It is a Kafka consumer group member (see internal/consumer): it consumes
 // course.requested and lesson.requested, generates the outline or the lesson
-// with the configured LLM provider (fake or Gemini), retrying and repairing
-// as configured, and publishes course.outlined or lesson.completed (and, for
+// through the configured provider chain (Gemini then Groq, or fakes), each
+// provider behind its own circuit breaker, retrying and repairing as
+// configured, and publishes course.outlined or lesson.completed (and, for
 // a task that still failed, a copy on its DLQ). Over HTTP it serves only
 // /healthz, /readyz (ready once it has joined its consumer group) and
 // /metrics.
@@ -28,8 +29,12 @@ import (
 	"github.com/Sourav108/text-to-learn/worker/internal/generate"
 	"github.com/Sourav108/text-to-learn/worker/internal/httpapi"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm/breaker"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm/failover"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm/fake"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm/gemini"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm/groq"
+	"github.com/Sourav108/text-to-learn/worker/internal/llm/schema"
 	"github.com/Sourav108/text-to-learn/worker/internal/metrics"
 )
 
@@ -95,30 +100,11 @@ func build(cfg config.Config, logger *slog.Logger) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
-	var provider llm.Provider
-	switch cfg.Provider {
-	case config.ProviderGemini:
-		g, changes, err := gemini.New(gemini.Config{
-			APIKey: cfg.GeminiAPIKey, Model: cfg.GeminiModel, BaseURL: cfg.GeminiBaseURL,
-			Client: &http.Client{Timeout: cfg.GenerateTimeout},
-		}, set)
-		if err != nil {
-			return nil, err
-		}
-		for contract, list := range changes {
-			for _, c := range list {
-				logger.Info("provider schema differs from contract", "provider", gemini.Name, "contract", contract,
-					"path", c.Path, "keyword", c.Keyword, "action", c.Action, "detail", c.Detail)
-			}
-		}
-		provider = g
-	default:
-		provider = fake.New(fake.Config{
-			Seed: cfg.FakeSeed, Latency: cfg.FakeLatency, Jitter: cfg.FakeJitter,
-			FailureRate: cfg.FakeFailureRate, InvalidJSONRate: cfg.FakeInvalidJSONRate,
-		})
-	}
 	m := metrics.New()
+	provider, err := chain(cfg, set, m, logger)
+	if err != nil {
+		return nil, err
+	}
 	retry := generate.RetryPolicy{MaxAttempts: cfg.MaxAttempts, BaseDelay: cfg.RetryBaseDelay, MaxDelay: cfg.RetryMaxDelay}
 	gen := generate.New(provider, set, generate.WithRetry(retry), generate.WithMetrics(m))
 	c, err := consumer.New(consumer.Config{
@@ -129,11 +115,79 @@ func build(cfg config.Config, logger *slog.Logger) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
-	logger.Info("worker configured", "provider", provider.Name(), "contracts", cfg.ContractsDir,
+	logger.Info("worker configured", "providers", provider.Name(), "contracts", cfg.ContractsDir,
 		"brokers", cfg.KafkaBrokers, "group", cfg.KafkaGroup, "consumerConcurrency", cfg.ConsumerConcurrency,
 		"generateTimeout", cfg.GenerateTimeout, "maxAttempts", retry.MaxAttempts,
 		"retryBaseDelay", retry.BaseDelay, "retryMaxDelay", retry.MaxDelay)
 	return &app{handler: httpapi.New(c.Ready, m.Handler()), consumer: c}, nil
+}
+
+// chain builds the configured providers, in order, each behind its own
+// circuit breaker, as one failover provider.
+func chain(cfg config.Config, set *contracts.Set, m *metrics.Metrics, logger *slog.Logger) (*failover.Chain, error) {
+	logChanges := func(name string, changes map[string][]schema.Change) {
+		for contract, list := range changes {
+			for _, c := range list {
+				logger.Info("provider schema differs from contract", "provider", name, "contract", contract,
+					"path", c.Path, "keyword", c.Keyword, "action", c.Action, "detail", c.Detail)
+			}
+		}
+	}
+	client := &http.Client{Timeout: cfg.GenerateTimeout}
+	var members []failover.Member
+	fakes := 0
+	for _, name := range cfg.Providers {
+		var p llm.Provider
+		label := name
+		switch name {
+		case config.ProviderGemini:
+			g, changes, err := gemini.New(gemini.Config{
+				APIKey: cfg.GeminiAPIKey, Model: cfg.GeminiModel, BaseURL: cfg.GeminiBaseURL, Client: client,
+			}, set)
+			if err != nil {
+				return nil, err
+			}
+			logChanges(gemini.Name, changes)
+			p = g
+		case config.ProviderGroq:
+			g, changes, err := groq.New(groq.Config{
+				APIKey: cfg.GroqAPIKey, Models: cfg.GroqModels, BaseURL: cfg.GroqBaseURL, Client: client,
+				MaxCompletionTokens: cfg.GroqMaxCompletionTokens, ReasoningEffort: cfg.GroqReasoningEffort,
+				OnCooldown: func(model, reason string, d time.Duration) {
+					m.ModelCooldown(groq.Name, model, reason)
+					logger.Warn("groq model set aside", "model", model, "reason", reason, "for", d)
+				},
+			}, set)
+			if err != nil {
+				return nil, err
+			}
+			logChanges(groq.Name, changes)
+			p = g
+		default:
+			failure, invalid := cfg.FakeRates(fakes)
+			fakes++
+			model := fmt.Sprintf("fake-%d", fakes)
+			if fakes > 1 {
+				label = model
+			}
+			p = fake.New(fake.Config{
+				Seed: cfg.FakeSeed + uint64(fakes-1), Latency: cfg.FakeLatency, Jitter: cfg.FakeJitter, //nolint:gosec // small positive count
+				FailureRate: failure, InvalidJSONRate: invalid, Model: model,
+			})
+		}
+		m.BreakerInit(label)
+		members = append(members, failover.Member{
+			Label: label, Provider: p,
+			Breaker: breaker.New(breaker.Config{
+				Name: label, Failures: cfg.BreakerFailures, OpenFor: cfg.BreakerOpenFor,
+				OnTransition: func(name string, from, to breaker.State, reason string) {
+					m.BreakerTransition(name, from, to, reason)
+					logger.Warn("circuit breaker", "provider", name, "from", from.String(), "to", to.String(), "reason", reason)
+				},
+			}),
+		})
+	}
+	return failover.New(members, failover.WithMetrics(m))
 }
 
 // run serves HTTP on ln and runs the consumer until ctx is cancelled (or the
