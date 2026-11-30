@@ -88,6 +88,10 @@ type Config struct {
 	OnCooldown func(model, reason string, d time.Duration)
 	// Now is the clock (time.Now if nil).
 	Now func() time.Time
+	// Limiter paces calls per model (Groq's limits are per model); nil means
+	// no pacing. A model with no slot before the deadline is skipped for this
+	// call, like one set aside.
+	Limiter llm.Limiter
 }
 
 type cooldown struct {
@@ -175,9 +179,19 @@ func (p *Provider) Repair(ctx context.Context, req llm.RepairRequest) (llm.Resul
 // when one answers 429.
 func (p *Provider) generate(ctx context.Context, purpose llm.Purpose, text, contract string) (llm.Result, error) {
 	var earlier []llm.Call
+	var throttled *llm.Error
 	for _, model := range p.cfg.Models {
 		if p.coolingDown(model) {
 			continue
+		}
+		if err := waitForSlot(ctx, p.cfg.Limiter, purpose, Name, model); err != nil {
+			if e, ok := llm.AsError(err); ok {
+				if throttled == nil || e.RetryAfter < throttled.RetryAfter {
+					throttled = e
+				}
+				continue
+			}
+			return llm.Result{}, err
 		}
 		res, err := p.call(ctx, purpose, text, contract, model)
 		var limited *rateLimited
@@ -196,6 +210,10 @@ func (p *Provider) generate(ctx context.Context, purpose llm.Purpose, text, cont
 		}
 		res.Earlier = earlier
 		return res, nil
+	}
+	if throttled != nil && len(earlier) == 0 {
+		// No model was set aside by Groq; the limiter has no slot soon enough.
+		return llm.Result{}, throttled
 	}
 	return llm.Result{}, p.allSetAside(purpose, earlier)
 }
@@ -396,6 +414,20 @@ func (p *Provider) call(ctx context.Context, purpose llm.Purpose, text, contract
 	// validator reports it and repair can fix it.
 	call.Outcome = llm.OutcomeOK
 	return llm.Result{Raw: withoutNulls([]byte(c.Message.Content)), Call: call}, nil
+}
+
+// waitForSlot asks the limiter for a call slot; a *llm.Busy becomes a
+// retryable rate-limit error (nothing was sent).
+func waitForSlot(ctx context.Context, l llm.Limiter, purpose llm.Purpose, provider, model string) error {
+	if l == nil {
+		return nil
+	}
+	err := l.Wait(ctx, provider, model)
+	var busy *llm.Busy
+	if errors.As(err, &busy) {
+		return llm.Throttled(purpose, busy)
+	}
+	return err
 }
 
 func fail(call llm.Call, outcome llm.Outcome, retryable bool, msg string) (llm.Result, error) {

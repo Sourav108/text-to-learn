@@ -2,7 +2,9 @@
 # Local JWT issuer for the compose end-to-end test. Needs only openssl, perl and jq.
 #
 #   jwt.sh keys            generate an RSA key and publish its JWKS under .keys/www
-#   jwt.sh token <sub>     print an RS256 access token for <sub>, valid 10 minutes
+#   jwt.sh token <sub> [permission...]
+#                          print an RS256 access token for <sub>, valid 10 minutes, with
+#                          the given Auth0 RBAC permissions (e.g. admin:reports) if any
 #
 # The compose e2e override serves .keys/www at http://jwks/ and points the API's
 # AUTH0_ISSUER_URI there, so the API validates these tokens through its normal
@@ -29,16 +31,19 @@ case "${1:-}" in
     chmod 644 "$DIR/www/.well-known/jwks.json"
     ;;
   token)
-    sub="${2:?usage: jwt.sh token <sub>}"
+    sub="${2:?usage: jwt.sh token <sub> [permission...]}"
+    perms=$(jq -cn '$ARGS.positional' --args "${@:3}")
     now=$(date +%s)
     header=$(jq -cn --arg kid "$KID" '{alg: "RS256", typ: "JWT", kid: $kid}' | b64url)
     payload=$(jq -cn --arg sub "$sub" --arg iss "$ISSUER" --arg aud "$AUDIENCE" --argjson now "$now" \
-      '{sub: $sub, iss: $iss, aud: $aud, iat: $now, exp: ($now + 600)}' | b64url)
+      --argjson perms "$perms" \
+      '{sub: $sub, iss: $iss, aud: $aud, iat: $now, exp: ($now + 600)}
+       + (if ($perms | length) > 0 then {permissions: $perms} else {} end)' | b64url)
     sig=$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -sign "$DIR/key.pem" -binary | b64url)
     printf '%s.%s.%s\n' "$header" "$payload" "$sig"
     ;;
   *)
-    echo "usage: $0 keys | token <sub>" >&2
+    echo "usage: $0 keys | token <sub> [permission...]" >&2
     exit 2
     ;;
 esac

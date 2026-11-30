@@ -232,6 +232,30 @@ func TestADailyQuotaIsAQuotaErrorUntilMidnightPacific(t *testing.T) {
 	}
 }
 
+type busy struct{ wait time.Duration }
+
+func (b busy) Wait(_ context.Context, provider, model string) error {
+	return &llm.Busy{Provider: provider, Model: model, Wait: b.wait}
+}
+
+func TestNoLimiterSlotIsARetryableRateLimitWithoutARequest(t *testing.T) {
+	var got capture
+	srv := server(t, 200, okReply, &got)
+	p, _, err := New(Config{APIKey: "k", Model: "m", BaseURL: srv.URL, Limiter: busy{3 * time.Second}}, set(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.GenerateLesson(context.Background(), llm.LessonRequest{LessonTitle: "t"})
+	e, ok := llm.AsError(err)
+	if !ok || e.Outcome != llm.OutcomeRateLimited || !e.Retryable || e.RetryAfter != 3*time.Second ||
+		e.Call.Provider != "gemini" || e.Call.Model != "m" || e.Call.LatencyMs != 0 {
+		t.Fatalf("got %+v", err)
+	}
+	if got.path != "" {
+		t.Fatalf("a request was sent to %s", got.path)
+	}
+}
+
 func TestRepairUsesTheContractsDerivedSchema(t *testing.T) {
 	var got capture
 	p := provider(t, server(t, 200, okReply, &got).URL)

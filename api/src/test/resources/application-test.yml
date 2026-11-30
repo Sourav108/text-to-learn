@@ -3,3 +3,9 @@ ttl:
   auth:
     issuer: https://test-issuer.text-to-learn.test/
     audience: https://api.text-to-learn.test
+  # High enough that no other test is throttled; RateLimitIT runs its own context with small limits.
+  rate-limit:
+    course-requests:
+      capacity: 1000
+      refill-every: PT0.01S
+    daily-generations: 1000

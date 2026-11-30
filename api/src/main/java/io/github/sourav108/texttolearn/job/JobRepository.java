@@ -34,6 +34,25 @@ public class JobRepository {
         .update();
   }
 
+  /** A running job (QUEUED, OUTLINING or GENERATING) and its course. */
+  public record ActiveJob(UUID jobId, UUID courseId) {}
+
+  /**
+   * The jobs this user requested that are still running (QUEUED, OUTLINING or GENERATING), oldest
+   * first. Jobs the user only joined (via dedupe) are someone else's request and not listed.
+   */
+  public List<ActiveJob> activeJobsOf(UUID userId) {
+    return jdbc.sql(
+            """
+            SELECT id AS job_id, course_id FROM jobs
+            WHERE requested_by = :user AND status IN ('QUEUED', 'OUTLINING', 'GENERATING')
+            ORDER BY created_at, id
+            """)
+        .param("user", userId)
+        .query(ActiveJob.class)
+        .list();
+  }
+
   /** The newest COURSE job for a course: what a deduplicated request follows. */
   public UUID latestCourseJob(UUID courseId) {
     return jdbc.sql(

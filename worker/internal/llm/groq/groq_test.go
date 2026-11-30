@@ -484,3 +484,33 @@ func TestNewRequiresAKeyAndDefaultsTheModels(t *testing.T) {
 		t.Fatalf("models %v", p.cfg.Models)
 	}
 }
+
+// busyFor is a limiter with no slot for the listed models (and their waits).
+type busyFor map[string]time.Duration
+
+func (b busyFor) Wait(_ context.Context, provider, model string) error {
+	if w, ok := b[model]; ok {
+		return &llm.Busy{Provider: provider, Model: model, Wait: w}
+	}
+	return nil
+}
+
+func TestAModelWithNoLimiterSlotIsSkippedForTheNext(t *testing.T) {
+	p, api, _, _ := newProvider(t, map[string][]exchange{"m-b": {ok(`{"n":2}`, "m-b")}})
+	p.cfg.Limiter = busyFor{"m-a": 5 * time.Second}
+	res, err := p.GenerateLesson(context.Background(), llm.LessonRequest{LessonTitle: "t"})
+	if err != nil || res.Call.Model != "m-b" || len(res.Earlier) != 0 {
+		t.Fatalf("got %+v %v", res, err)
+	}
+	if got := strings.Join(api.models(), ","); got != "m-b" {
+		t.Fatalf("requests %s: the busy model must not be called", got)
+	}
+
+	p.cfg.Limiter = busyFor{"m-a": 5 * time.Second, "m-b": 2 * time.Second, "m-c": 9 * time.Second}
+	_, err = p.GenerateLesson(context.Background(), llm.LessonRequest{LessonTitle: "t"})
+	e, isLLM := llm.AsError(err)
+	if !isLLM || e.Outcome != llm.OutcomeRateLimited || !e.Retryable || e.Quota || e.RetryAfter != 2*time.Second ||
+		e.Call.LatencyMs != 0 || e.Call.Model != "m-b" {
+		t.Fatalf("every model busy: got %+v", err)
+	}
+}

@@ -127,6 +127,42 @@ type Provider interface {
 	Repair(ctx context.Context, req RepairRequest) (Result, error)
 }
 
+// Limiter paces calls to a provider (per model) so they stay inside its
+// request-per-minute limit. Wait blocks until the call may go, or returns a
+// *Busy when the wait would outlast the caller's deadline (then nothing was
+// reserved). Implementations fail open: if their store is unavailable they
+// return nil.
+type Limiter interface {
+	Wait(ctx context.Context, provider, model string) error
+}
+
+// Busy is a Limiter's answer when the next slot is further away than the
+// caller can wait.
+type Busy struct {
+	Provider, Model string
+	Wait            time.Duration
+}
+
+func (b *Busy) Error() string {
+	return fmt.Sprintf("rate limit: %s %s has no slot for %s", b.Provider, b.Model, b.Wait.Round(time.Millisecond))
+}
+
+// Throttled turns a limiter's *Busy into the error an adapter returns: rate
+// limited, retryable after the wait. Its Call is recorded with latency 0 and
+// no tokens: refused locally, not sent.
+func Throttled(purpose Purpose, b *Busy) *Error {
+	return &Error{
+		Outcome: OutcomeRateLimited, Retryable: true, RetryAfter: b.Wait, Msg: b.Error(),
+		Call: Call{Purpose: purpose, Provider: b.Provider, Model: b.Model, Outcome: OutcomeRateLimited},
+	}
+}
+
+// NoLimit is a Limiter that never waits.
+type NoLimit struct{}
+
+// Wait implements Limiter.
+func (NoLimit) Wait(context.Context, string, string) error { return nil }
+
 // Error is a failed call. Call is filled in as far as known, so usage can
 // still be recorded.
 type Error struct {

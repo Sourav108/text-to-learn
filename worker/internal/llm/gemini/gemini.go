@@ -56,6 +56,9 @@ type Config struct {
 	Client  *http.Client
 	// Now is the clock (time.Now if nil).
 	Now func() time.Time
+	// Limiter paces calls (per model) to stay inside the RPM limit; nil
+	// means no pacing.
+	Limiter llm.Limiter
 }
 
 func (c Config) now() time.Time {
@@ -220,6 +223,9 @@ func rateLimit(ae apiError, now time.Time) (daily bool, wait time.Duration) {
 var safetyFinish = map[string]bool{"SAFETY": true, "PROHIBITED_CONTENT": true, "BLOCKLIST": true, "SPII": true}
 
 func (p *Provider) generate(ctx context.Context, purpose llm.Purpose, text string, responseSchema map[string]any) (llm.Result, error) {
+	if err := waitForSlot(ctx, p.cfg.Limiter, purpose, Name, p.cfg.Model); err != nil {
+		return llm.Result{}, err
+	}
 	call := llm.Call{Purpose: purpose, Provider: Name, Model: p.cfg.Model}
 	body, err := json.Marshal(request{
 		Contents:         []content{{Role: "user", Parts: []part{{Text: text}}}},
@@ -296,6 +302,20 @@ func (p *Provider) generate(ctx context.Context, purpose llm.Purpose, text strin
 	}
 	call.Outcome = llm.OutcomeOK
 	return llm.Result{Raw: []byte(out.String()), Call: call}, nil
+}
+
+// waitForSlot asks the limiter for a call slot; a *llm.Busy becomes a
+// retryable rate-limit error (nothing was sent).
+func waitForSlot(ctx context.Context, l llm.Limiter, purpose llm.Purpose, provider, model string) error {
+	if l == nil {
+		return nil
+	}
+	err := l.Wait(ctx, provider, model)
+	var busy *llm.Busy
+	if errors.As(err, &busy) {
+		return llm.Throttled(purpose, busy)
+	}
+	return err
 }
 
 func fail(call llm.Call, outcome llm.Outcome, retryable bool, msg string) (llm.Result, error) {

@@ -36,6 +36,8 @@ import (
 	"github.com/Sourav108/text-to-learn/worker/internal/llm/groq"
 	"github.com/Sourav108/text-to-learn/worker/internal/llm/schema"
 	"github.com/Sourav108/text-to-learn/worker/internal/metrics"
+	"github.com/Sourav108/text-to-learn/worker/internal/ratelimit"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -134,6 +136,7 @@ func chain(cfg config.Config, set *contracts.Set, m *metrics.Metrics, logger *sl
 		}
 	}
 	client := &http.Client{Timeout: cfg.GenerateTimeout}
+	limiter := limiter(cfg, m, logger)
 	var members []failover.Member
 	fakes := 0
 	for _, name := range cfg.Providers {
@@ -143,6 +146,7 @@ func chain(cfg config.Config, set *contracts.Set, m *metrics.Metrics, logger *sl
 		case config.ProviderGemini:
 			g, changes, err := gemini.New(gemini.Config{
 				APIKey: cfg.GeminiAPIKey, Model: cfg.GeminiModel, BaseURL: cfg.GeminiBaseURL, Client: client,
+				Limiter: limiter,
 			}, set)
 			if err != nil {
 				return nil, err
@@ -153,6 +157,7 @@ func chain(cfg config.Config, set *contracts.Set, m *metrics.Metrics, logger *sl
 			g, changes, err := groq.New(groq.Config{
 				APIKey: cfg.GroqAPIKey, Models: cfg.GroqModels, BaseURL: cfg.GroqBaseURL, Client: client,
 				MaxCompletionTokens: cfg.GroqMaxCompletionTokens, ReasoningEffort: cfg.GroqReasoningEffort,
+				Limiter: limiter,
 				OnCooldown: func(model, reason string, d time.Duration) {
 					m.ModelCooldown(groq.Name, model, reason)
 					logger.Warn("groq model set aside", "model", model, "reason", reason, "for", d)
@@ -172,7 +177,7 @@ func chain(cfg config.Config, set *contracts.Set, m *metrics.Metrics, logger *sl
 			}
 			p = fake.New(fake.Config{
 				Seed: cfg.FakeSeed + uint64(fakes-1), Latency: cfg.FakeLatency, Jitter: cfg.FakeJitter, //nolint:gosec // small positive count
-				FailureRate: failure, InvalidJSONRate: invalid, Model: model,
+				FailureRate: failure, InvalidJSONRate: invalid, Model: model, Limiter: limiter,
 			})
 		}
 		m.BreakerInit(label)
@@ -188,6 +193,23 @@ func chain(cfg config.Config, set *contracts.Set, m *metrics.Metrics, logger *sl
 		})
 	}
 	return failover.New(members, failover.WithMetrics(m))
+}
+
+// limiter is the global per-provider rate limiter on REDIS_ADDR, or none.
+// Short Redis timeouts: it fails open, so a slow Redis must not stall calls.
+func limiter(cfg config.Config, m *metrics.Metrics, logger *slog.Logger) llm.Limiter {
+	if cfg.RedisAddr == "" {
+		logger.Info("rate limiter off (no REDIS_ADDR)")
+		return llm.NoLimit{}
+	}
+	client := redis.NewClient(&redis.Options{
+		Addr: cfg.RedisAddr, DialTimeout: 500 * time.Millisecond,
+		ReadTimeout: 300 * time.Millisecond, WriteTimeout: 300 * time.Millisecond,
+		MaxRetries: 1,
+	})
+	rpm := map[string]int{config.ProviderGemini: cfg.GeminiRPM, config.ProviderGroq: cfg.GroqRPM, config.ProviderFake: cfg.FakeRPM}
+	logger.Info("rate limiter on", "redis", cfg.RedisAddr, "rpm", rpm)
+	return ratelimit.New(client, rpm, m, logger)
 }
 
 // run serves HTTP on ln and runs the consumer until ctx is cancelled (or the

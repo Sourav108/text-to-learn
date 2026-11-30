@@ -24,11 +24,12 @@ DEADLINE="${CHAOS_DEADLINE:-600}"
 MIN_KILLS="${CHAOS_MIN_KILLS:-3}"
 
 run_id="$(date +%s)-$RANDOM"
-token=$("$E2E/jwt.sh" token "chaos|$run_id")
 
-step "start $COURSES courses"
+step "start $COURSES courses, one user each"
+# One user per course: a single user would hit the per-user rate limit and daily quota (M4).
 jobs=()
 for i in $(seq 1 "$COURSES"); do
+  token=$("$E2E/jwt.sh" token "chaos|$run_id-$i")
   jobs+=("$(post_course "$token" "Chaos topic $i, run $run_id" "chaos-$run_id-$i")")
 done
 echo "${#jobs[@]} jobs started"
