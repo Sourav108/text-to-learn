@@ -64,7 +64,7 @@ Groq stays the failover. When Gemini's daily quota runs out, its breaker opens a
 - Typical course (16 calls): **at least ~65 s**, so roughly 1–1.5 min including outline latency. Largest course (31 calls): **at least ~2 min**.
 - The limiter is global per provider, so concurrent generations share the budget: two typical courses at once take ~2–2.5 min each. Parallel lesson generation helps only up to the RPM ceiling; on the real provider it cannot beat ~4 s per lesson.
 - With Flash (~5 RPM), the same course would take at least ~3.2 min.
-- **Until Milestone 3:** there is no rate limiter and no retries, so a 429 fails the lesson (or the outline). With a real provider the worker consumes one record at a time (`CONSUMER_CONCURRENCY=1`, enforced at startup): sequential calls at a typical 3–6 s latency stay near or under 15 RPM, so a typical course takes about 1–1.5 min. Benchmarks are unaffected because they use the fake provider (12 partitions at once).
+- **From Milestone 4** the worker's Redis rate limiter paces every call (one slot per `60 s / (RPM − 1)` per provider and model), so a real provider runs `CONSUMER_CONCURRENCY=4` by default and a typical course still takes ~65 s at 15 RPM. Without `REDIS_ADDR` (no limiter) the old rule applies: one record at a time, enforced at startup. Benchmarks are unaffected because they use the fake provider (12 partitions at once, unpaced unless `FAKE_RPM` is set).
 
 **Tokens per call (assumption until `llm_calls` has real data).** Input is about 1.5–2k tokens: the prompt plus the derived lesson schema (3.7–5.7 KB). Output is about 1.5–2.5k tokens for a full lesson (several KB of JSON: blocks plus 3–5 MCQs). The `gpt-oss` models also spend reasoning tokens, which count toward TPM. Planning figures: **~4,000 tokens per lesson call, ~2,000 per outline**, so a typical 16-call course is **~62,000 tokens** (a 31-call course ~122,000). Replace these with medians from `llm_calls` once real calls are logged (M4).
 
@@ -162,7 +162,7 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 
 ### Retries, backpressure, validation
 - Errors are either **retryable** (timeout, 5xx, 429, invalid JSON) or **terminal** (400, safety block, unknown event `schemaVersion`). Invalid output after repair is retryable (M3 part A). Every breaker open is not terminal: the call waits for the first one to reopen, and fails at once only if none reopens before the task's deadline (M3 part B).
-- Workers take a token from a **global per-provider rate limiter in Redis** before each call, and honour `Retry-After`. Buckets are sized from the [Free-tier budget](#free-tier-budget): RPM and requests/day for Gemini; for Groq, **per model**, requests plus tokens per minute and per day. Token buckets reserve the call's `max_completion_tokens` plus the estimated input up front, then refund the difference from the reported usage. The per-user bucket at the API handles fairness; the global limiter protects quotas.
+- Workers take a slot from a **global per-provider rate limiter in Redis** before each call (M4: `internal/ratelimit`), keyed by provider **and model**, and honour `Retry-After`. It paces **requests per minute** only: `GEMINI_RPM` (15) and `GROQ_RPM` (30 per model). Daily request quotas are left to the breaker (a `PerDay` 429 holds it open until the reset), and Groq's token limits to its 429s and per-model rotation; see [Known Limitations](#known-limitations) for why the planned token reservation was not built. It fails open when Redis is unavailable. The per-user bucket at the API handles fairness; the global limiter protects quotas.
 - In-process retry: at most 3 attempts (`MAX_ATTEMPTS`) with 2s/4s/8s backoff and full jitter, then failover to the next provider, then DLQ. Invalid output (still invalid after its repair) is **retryable**: it fails that attempt, not the task.
 - **Validation pipeline, per attempt** (so at most 2 LLM calls per attempt, 6 per task):
   1. Structured output mode.
@@ -208,7 +208,7 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 ### Health probes
 - **API:**
   - Liveness probe: `/actuator/health/liveness` (process only).
-  - Readiness probe: `/actuator/health/readiness`, which includes Postgres, and Redis once the API uses it (Milestone 4, Bucket4j). Until then readiness is `readinessState` + `db`.
+  - Readiness probe: `/actuator/health/readiness`: `readinessState` + `db`. **Not Redis** (M4): the API's only Redis use, rate limiting, fails open, so Redis is optional by design; gating readiness on it would take every replica out of rotation during a Redis outage and block all requests. Redis is reported in the `dependencies` group (`/actuator/health/dependencies`) for dashboards.
   - Never use plain `/actuator/health` for liveness: once Postgres is a dependency, a database outage would restart every API pod and make things worse.
 - **Worker:**
   - `/healthz`: liveness, process only.
@@ -217,7 +217,9 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
 - k8s also uses a `startupProbe` on the API (60s budget, per the resource budget) so slow JVM starts on 2 OCPU are not killed by liveness.
 
 ### Abuse and quota guards
-- At most **1 active generation per user** (joining an existing course does not count). At most **5 new generations per user per day**; enrollments into existing courses do not count.
+- At most **5 new generations per user per UTC day** (`TTL_DAILY_GENERATIONS`; a new course or a retried FAILED one); joining an existing course never counts. Checked in Postgres (`course_requests`) inside the transaction that decides the request, under a per-user advisory lock. Past it: `429` with `Retry-After` until midnight UTC.
+- A per-user **token bucket** in Redis on every `POST /courses` that is not an idempotent replay (burst 5, one more every 6 s). Past it: `429` with `Retry-After`. Fails open without Redis; the daily quota still bounds spend.
+- At most **1 active generation per user** (joining an existing course does not count): **not built yet** (it was not in the M4 list).
 - The topic is capped at 200 characters and inserted into the prompt as quoted data. Safety blocks are rejected.
 
 ## Data Model
@@ -295,16 +297,22 @@ outbox       (id bigserial PK, topic text, msg_key text, payload jsonb, headers 
               created_at timestamptz, published_at timestamptz NULL)
               INDEX (id) WHERE published_at IS NULL
 
-llm_calls    (id bigserial PK, job_id uuid, lesson_id uuid NULL,
+llm_calls    (id bigserial PK, event_id uuid, seq int,        -- UNIQUE (event_id, seq): an event counts once
+              job_id uuid FK, course_id uuid FK, lesson_id uuid NULL,
               purpose text,       -- OUTLINE | LESSON | REPAIR
               provider text, model text, prompt_tokens int, completion_tokens int, latency_ms int,
-              outcome text,       -- OK | INVALID_SYNTAX | INVALID_SEMANTIC | RATE_LIMITED | ERROR | SAFETY
-              created_at)         -- written by the API from lesson.completed.usage
+              outcome text,       -- OK | INVALID_* | RATE_LIMITED | ERROR | SAFETY
+              est_cost_usd numeric NULL,   -- ESTIMATE from ttl.cost.prices at write time; NULL = unpriced
+              created_at)         -- written by the API from course.outlined and lesson.completed usage
+
+course_requests (id bigserial PK, user_id uuid FK, course_id uuid FK, job_id uuid FK,
+              outcome text,       -- GENERATED | RETRIED | DEDUPLICATED (idempotent replays are not rows)
+              created_at)         -- daily quota and dedupe hit rate
 
 video_cache  (query_norm text PK, results jsonb, fetched_at timestamptz)   -- one YouTube search per module
 
-model_prices (provider text, model text, input_per_mtok numeric, output_per_mtok numeric,
-              PRIMARY KEY (provider, model))                  -- "equivalent cost" at paid list prices
+-- No model_prices table: prices are configuration (ttl.cost.prices: provider, model-prefix,
+-- input/output USD per 1M tokens), matched by the longest model prefix.
 ```
 
 **How `POST /courses` resolves:**
@@ -317,8 +325,8 @@ model_prices (provider text, model text, input_per_mtok numeric, output_per_mtok
 4. Generation runs after commit, via the outbox (M1 ran it synchronously in the request).
 
 **Redis keys:**
-- `rl:user:{id}`: per-user token bucket.
-- `rl:provider:{provider}`: global per-provider limiter.
+- `rl:user:{id}:courses`: per-user token bucket on `POST /courses`.
+- `rl:provider:{provider}:{model}`: global per-provider limiter (next free slot, per model).
 - `lesson:{id}:lock`: worker lock.
 - `job:{id}:cancelled`: cancel flag.
 - `course:{id}:json`: hot read cache, 1h TTL.
@@ -407,7 +415,7 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
 - **Parallel vs sequential generation time** for an N-lesson course: 1 worker with concurrency 1, compared with 2 workers × 12 partitions. Fake provider.
 - **p95 latency** of `POST /courses` and `GET /courses/{id}` under a k6 load test run off-box (laptop or Actions runner, never on the VM). Fake provider.
 - **Zero lost jobs:** `kill -9` a worker pod every 30s during a 200-course run with the fake provider at a 5% failure rate. Every job reaches a terminal state within 15 minutes, and lesson counts match. Automated in `chaos/` and run in CI from milestone 3.
-- **Dedupe (cache) hit rate and tokens saved per 100 requests**, priced at paid list prices from `model_prices`. A "hit" is a `POST /courses` that resolves to an existing course (ready or in-flight) through the topic-hash unique constraint, with no new LLM calls. **The rate depends on the topic mix and on how loose normalisation is**: lexical normalisation only merges near-identical wordings, and in-flight joins count as hits. The load test therefore draws topics from a stated distribution (Zipf over 50 topics, with wording variants) and reports that distribution next to the number.
+- **Dedupe (cache) hit rate and tokens saved per 100 requests**, priced at paid list prices from the `ttl.cost.prices` table (an estimate, not billing data). A "hit" is a `POST /courses` that resolves to an existing course (ready or in-flight) through the topic-hash unique constraint, with no new LLM calls. **The rate depends on the topic mix and on how loose normalisation is**: lexical normalisation only merges near-identical wordings, and in-flight joins count as hits. The load test therefore draws topics from a stated distribution (Zipf over 50 topics, with wording variants) and reports that distribution next to the number.
 - **JSON validity** on first try vs after repair, reported **separately for syntax and semantic checks** and per provider. This is measured from real Gemini and Groq calls logged in `llm_calls`, because it is a property of the models, not of throughput. It is the only metric not taken from the fake provider.
 - **Failover:** with Gemini forced to fail (fault injection in the adapter), share of lessons completed via Groq, plus the added latency.
 
@@ -440,6 +448,7 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
      - **Blocking: SSE dedupe must key on revision.** Each stream drops a lesson event unless it moves that lesson's status forward. That holds only while a lesson moves forward within one revision. Regeneration moves a lesson from SUCCEEDED or FAILED back to QUEUED, so with a status-only key the new revision's QUEUED and its result look like steps back or repeats, are dropped, and the client never sees the regenerated content. The dedupe key must be `(lessonId, revision, status)`, with a higher revision always forwarded, and lesson deltas and snapshots must carry `revision`. Add an SSE test that regenerates a SUCCEEDED lesson on an open stream and asserts the new content's event arrives.
      - **Decide: time out to PARTIAL, not FAILED, when some lessons succeeded.** Today a timed-out job turns its course FAILED even if most lessons succeeded. The next request then regenerates the whole course: the succeeded lessons are thrown away and their provider quota is spent again. FAILED is right while PARTIAL has no exit. Once regenerate exists, a job that times out with `done_lessons > 0` should finish as PARTIAL, with its missing lessons marked FAILED so regenerate can fix them; only a job with no succeeded lesson stays FAILED. Make the change in the same PR as regenerate, or record why not.
 4. **Cost controls:** dedupe hit metrics, per-user bucket + daily quota (Bucket4j on Redis), `llm_calls` accounting, equivalent-cost report.
+   - **Done (2026-11-30, branch `m4-cost`):** per-user Redis token bucket (Lua, fails open) and Postgres daily generation quota on `POST /courses`, both `429` + `Retry-After`; worker per-provider, per-model RPM limiter in Redis (fails open), lifting the one-record-at-a-time rule; V7 `llm_calls` (every reported call, estimated cost from the configurable `ttl.cost.prices`) and `course_requests` (GENERATED / RETRIED / DEDUPLICATED); `GET /admin/cost-report` (`admin:reports`): calls, tokens, estimated cost per model, top courses and users, dedupe hit rate and savings; Redis in health (`dependencies` group), deliberately not in readiness. Not done: SSE fan-out over Redis pub/sub, 1 active generation per user, Groq token-based limiting.
 5. **Deploy (before the UI):** Terraform + k3s + Cloudflare Tunnel + CI/CD (`deploy.yml`) + Prometheus/Grafana/OTel, the topic-provisioning `Job`, and liveness, readiness and startup probes as defined in [Health probes](#health-probes). This exposes arm64 and memory problems early, and observability exists before the numbers are needed.
 6. **Product surface + numbers:** minimal React UI, YouTube (one search per module, cached in Postgres), PDF export, k6 run against the fake provider, README with architecture diagram and measured results.
 
@@ -528,11 +537,32 @@ Cut from the top:
 - **Groq daily-quota exhaustion is detected by parsing the error message text.** Groq documents no header or error code for it: its `x-ratelimit-*-tokens` headers are per minute, and its 429 bodies are not documented. The adapter treats a 429 whose message says "per day", "(TPD)" or "(RPD)" as a daily limit and sets the model aside for the "try again in" duration it names (else `retry-after`, else 1 hour). **This will break if Groq rewords the message:** a daily limit then looks like a per-minute one, so the model is retried after a short wait and keeps answering 429, and Groq's breaker never trips for quota (it can still open on repeated failures). **Untested against the real API:** the wording comes from Groq's error format as commonly reported, not from a recorded response; `provider-smoke.yml` (M3, not built yet) should record a real one.
 - **Gemini's daily reset is assumed to be midnight Pacific**, from the `QuotaFailure` violation's `PerDay` quota id; not verified.
 
+- **Groq is paced by requests only, not tokens.** The plan's token buckets ("reserve `max_completion_tokens` plus the estimated input, refund from usage") cannot work as written: a lesson call reserves `GROQ_MAX_COMPLETION_TOKENS` (8,192) plus ~2k input, which is more than Groq's whole 8,000 TPM per model, so no reservation would ever fit. Groq's token limits are instead handled reactively: its 429 sets the model aside until its retry-after and the call moves to the next model. A token limiter needs a realistic per-call estimate (medians from `llm_calls`) rather than the maximum.
+- **Fail open means unpaced while Redis is down.** Both limiters let calls through when Redis is unavailable: the per-user bucket stops limiting request bursts (the Postgres daily quota still bounds generations), and the worker's RPM limiter stops pacing, so a real provider sees 429s until Redis returns (the retry loop and the breaker absorb them).
+- **Cost estimates are fixed at write time.** `llm_calls.est_cost_usd` uses the price table when the call is recorded; changing a price does not reprice history, and a call recorded with no matching price stays unpriced. Gemini calls are priced by the concrete `modelVersion` they report; Google's pricing page does not say which model `gemini-flash-lite-latest` points to.
+- **Calls refused locally are recorded.** A call the limiter (or Groq rotation) refused without sending is in usage, and so in `llm_calls`, as `RATE_LIMITED` with latency 0 and no tokens. It costs nothing, but counts in the report's call totals by outcome.
+- **The quota day is UTC; Gemini's is Pacific.** The per-user daily quota resets at midnight UTC, Gemini's daily quota (assumed) at midnight Pacific.
+
 ## Review Status
 
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-11-30: Milestone 4**
+
+| Change | Why |
+|---|---|
+| **Redis is not a readiness dependency** | The plan put Redis in readiness from M4, but the same milestone makes rate limiting fail open: with Redis in readiness, a Redis outage takes every replica out of rotation and blocks all requests, the outcome fail-open exists to prevent. Redis is in the `dependencies` health group instead. |
+| The daily quota is in **Postgres** (`course_requests`), not Bucket4j on Redis | The quota counts new *generations*, and only the deciding transaction knows whether a request generates (dedupe, FAILED retry). A Redis counter cannot be atomic with that decision: it would count requests that roll back, or miss concurrent ones. Postgres also keeps the quota working when Redis is down. |
+| The per-user bucket is a small Lua script, not Bucket4j | One atomic script with the Redis server clock is all the bucket needs; it keeps fail-open, timeouts (200 ms) and the 429's `Retry-After` in our code, and adds no dependency. |
+| The worker limiter paces RPM per provider **and model**; no token buckets | Gemini's and Groq's limits are per model. Token reservation as specified cannot fit Groq's 8,000 TPM (see [Known Limitations](#known-limitations)). |
+| The workaround being replaced is `CONSUMER_CONCURRENCY=1` | The task called it `LESSON_CONCURRENCY=1` from M1; that variable (the sync path's lesson parallelism) was removed in M2 part B. The rule since then was one *consumed record* at a time with a real provider. It now applies only without `REDIS_ADDR`. |
+| No `model_prices` table: prices are configuration, matched by **model prefix**, and the cost is labelled an estimate everywhere | Calls report concrete model versions (`gemini-3.1-flash-lite-…`), so exact-name keys would miss; a config list is easier to correct than a seeded table. Free-tier calls are not billed, so "cost" can only be an estimate at paid list prices. |
+| `llm_calls` gains `event_id`/`seq` (unique), `course_id` and the estimated cost; calls are recorded even for stale results; also from `course.outlined` | Without a key, a redelivered event would double-count; a redelivered *task* made real calls, so its "stale" result's usage still counts. The plan wrote calls only from `lesson.completed`, missing the outline's. |
+| A user's cost is the jobs they requested; dedupe savings are the joined job's calls | The plan said "per user" without saying how a shared course's cost is split. Charging the requester makes joins free, which is what dedupe saves. |
+| Redis-backed SSE fan-out (`PUBLISH job:{id}`) not built | The plan tied it to "when the API gets a Redis client" (M4), but it was not in the M4 list and the API still runs one replica. |
+| `JobStreams` restarts its executor on `start()` | Found here: a second test context (rate limits) made Spring pause the shared one (`stop()`), and SSE then failed with `RejectedExecutionException` (500) when it resumed. A lifecycle bean must survive stop/start. |
 
 **2026-11-30: Milestone 3 part B**
 
