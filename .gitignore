@@ -18,6 +18,7 @@ coverage.out
 
 # Node
 node_modules/
+web/dist/
 
 # Secrets and local overrides
 .env
