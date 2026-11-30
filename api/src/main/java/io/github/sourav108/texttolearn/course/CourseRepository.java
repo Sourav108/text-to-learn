@@ -189,6 +189,33 @@ public class CourseRepository {
         .update();
   }
 
+  /** Most courses {@code GET /courses} returns; the newest enrollments first. */
+  static final int MAX_LISTED = 200;
+
+  /** The courses the user is enrolled in, most recently enrolled first. */
+  public List<CourseSummary> listForUser(UUID userId) {
+    return jdbc.sql(
+            """
+            SELECT c.id, e.via_job_id AS current_job_id, c.topic_display AS topic, c.title,
+                   c.status,
+                   count(l.id)::int AS total_lessons,
+                   (count(l.id) FILTER (WHERE l.status = 'SUCCEEDED'))::int AS succeeded_lessons,
+                   (count(l.id) FILTER (WHERE l.status = 'FAILED'))::int AS failed_lessons,
+                   e.enrolled_at
+            FROM enrollments e
+            JOIN courses c ON c.id = e.course_id
+            LEFT JOIN lessons l ON l.course_id = c.id
+            WHERE e.user_id = :user
+            GROUP BY c.id, e.via_job_id, e.enrolled_at
+            ORDER BY e.enrolled_at DESC, c.id
+            LIMIT :max
+            """)
+        .param("user", userId)
+        .param("max", MAX_LISTED)
+        .query(CourseSummary.class)
+        .list();
+  }
+
   /** The course if the user is enrolled in it; empty otherwise (no existence leak). */
   public Optional<CourseView> findForUser(UUID courseId, UUID userId) {
     record Header(

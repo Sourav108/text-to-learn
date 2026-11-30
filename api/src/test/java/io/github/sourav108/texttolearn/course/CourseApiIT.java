@@ -205,6 +205,39 @@ class CourseApiIT {
   }
 
   @Test
+  void listsTheCallersCoursesNewestFirstWithLessonCounts() {
+    assertThat(api.body(api.get("/courses", carol))).isEmpty();
+    assertThat(api.get("/courses", null).statusCode()).isEqualTo(401);
+
+    String otherTopic = "Raft leader election " + UUID.randomUUID();
+    worker.serve(norm(otherTopic));
+    JsonNode first = api.body(api.postCourse(alice, key(), topic));
+    awaitJob(first.get("jobId").asString(), alice, "COMPLETED");
+    JsonNode second = api.body(api.postCourse(alice, key(), otherTopic));
+    // bob joins alice's first course only.
+    api.postCourse(bob, key(), topic);
+
+    JsonNode list = api.body(api.get("/courses", alice));
+    assertThat(list).hasSize(2);
+    assertThat(list.get(0).get("id")).isEqualTo(second.get("courseId"));
+    assertThat(list.get(0).get("currentJobId")).isEqualTo(second.get("jobId"));
+    assertThat(list.get(0).get("topic").asString()).isEqualTo(otherTopic);
+    JsonNode done = list.get(1);
+    assertThat(done.get("id")).isEqualTo(first.get("courseId"));
+    assertThat(done.get("status").asString()).isEqualTo("READY");
+    assertThat(done.get("title").asString()).startsWith("Introduction to");
+    assertThat(done.get("totalLessons").asInt()).isEqualTo(9);
+    assertThat(done.get("succeededLessons").asInt()).isEqualTo(9);
+    assertThat(done.get("failedLessons").asInt()).isZero();
+    assertThat(done.hasNonNull("enrolledAt")).isTrue();
+    assertThat(done.has("modules")).isFalse();
+
+    JsonNode bobs = api.body(api.get("/courses", bob));
+    assertThat(bobs).hasSize(1);
+    assertThat(bobs.get(0).get("id")).isEqualTo(first.get("courseId"));
+  }
+
+  @Test
   void usersWhoAreNotEnrolledCannotSeeCoursesOrJobs() {
     JsonNode a = api.body(api.postCourse(alice, key(), topic));
 

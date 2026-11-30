@@ -209,6 +209,23 @@ echo "$n_calls calls ($n_priced priced) over $n_lessons lessons, $job_tokens tok
 (( n_calls >= total + 1 )) || fail "$n_calls calls recorded, want at least the outline + $total lessons"
 (( n_priced == n_calls && n_lessons == total && job_tokens > 0 )) || fail "llm_calls: $calls"
 
+step "GET /jobs/{id}/calls: the same calls for the UI, and who served every lesson; hidden from carol"
+expect 200 GET "/jobs/$job_id/calls" "$bob"
+jq -e --argjson n "$n_calls" --argjson total "$total" '
+  (.calls | length) == $n and (.servedBy | length) == $total
+  and all(.servedBy[]; .provider == "fake")
+  and ([.calls[] | select(.purpose == "OUTLINE")] | length) >= 1' "$OUT/body" >/dev/null \
+  || fail "job calls: $(jq -c '{calls: (.calls | length), servedBy: (.servedBy | length)}' "$OUT/body")"
+expect 404 GET "/jobs/$job_id/calls" "$carol"
+
+step "GET /courses: lists the caller's courses with lesson counts"
+expect 200 GET /courses "$bob"
+jq -e --arg c "$course_id" --argjson total "$total" \
+  'length == 1 and .[0].id == $c and .[0].status == "READY" and .[0].succeededLessons == $total' \
+  "$OUT/body" >/dev/null || fail "bob's course list: $(cat "$OUT/body")"
+expect 200 GET /courses "$carol"
+[[ "$(jq length "$OUT/body")" == 0 ]] || fail "carol's course list is not empty: $(cat "$OUT/body")"
+
 step "GET /admin/cost-report: needs admin:reports; estimates labelled; bob's join counted as a dedupe hit"
 admin=$("$E2E/jwt.sh" token "e2e|admin-$run_id" admin:reports)
 expect 403 GET "/admin/cost-report" "$alice"
