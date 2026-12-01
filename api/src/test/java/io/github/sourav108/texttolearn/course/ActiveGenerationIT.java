@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import io.github.sourav108.texttolearn.job.JobProperties;
 import io.github.sourav108.texttolearn.support.Api;
+import io.github.sourav108.texttolearn.support.Await;
 import io.github.sourav108.texttolearn.support.IntegrationTest;
 import io.github.sourav108.texttolearn.support.TestJwts;
 import java.net.http.HttpResponse;
@@ -131,6 +132,10 @@ class ActiveGenerationIT {
   void aStuckJobIsFailedAndDoesNotBlock() {
     JsonNode first = created(api.postCourse(alice, key(), topic("Active stuck")));
     String jobId = first.get("jobId").asString();
+    // Age the job only once the relay has published it: publishing (QUEUED -> OUTLINING) sets
+    // last_progress_at = now(), which would undo an ageing done before it. Nothing else touches an
+    // OUTLINING job here (no worker answers), so the ageing then holds.
+    Await.until("job OUTLINING", () -> "OUTLINING".equals(jobStatus(jobId)));
     jdbc.sql(
             """
             UPDATE jobs SET created_at = now() - make_interval(secs => :secs),
@@ -140,6 +145,16 @@ class ActiveGenerationIT {
         .param("secs", jobProps.maxAge().plusMinutes(1).toSeconds())
         .param("id", UUID.fromString(jobId))
         .update();
+    assertThat(
+            jdbc.sql(
+                    "SELECT status = 'OUTLINING' AND last_progress_at < now() - make_interval(secs"
+                        + " => :secs) FROM jobs WHERE id = :id")
+                .param("secs", jobProps.maxAge().toSeconds())
+                .param("id", UUID.fromString(jobId))
+                .query(Boolean.class)
+                .single())
+        .as("the job is stuck before the second request")
+        .isTrue();
     created(api.postCourse(alice, key(), topic("Active after stuck")));
     assertThat(jobStatus(jobId)).isEqualTo("FAILED");
   }
