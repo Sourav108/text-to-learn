@@ -334,7 +334,7 @@ docker run --rm -v "$PWD":/src -w /src/worker golangci/golangci-lint:v2.15.0 gol
 - **terraform:** `terraform fmt -check` and `validate` (no credentials, nothing applied), then `check-guardrails.sh`, which fails on any instance shape other than the literal `VM.Standard.A1.Flex` or any load balancer, and its own test proving it does.
 - **k8s:** builds both overlays, checks every container's memory request equals its limit with no CPU limit, brings the stack up on k3d with `deploy/k8s/local/up.sh` and runs `deploy/k8s/e2e.sh` through the ingress.
 
-`.github/workflows/deploy.yml` builds the api, worker and web images for amd64 and arm64 on native runners, on every PR. On a push to `main` it pushes them to GHCR by digest and merges each into one multi-arch manifest tagged `main` and `sha-<commit>`. GHCR makes a new package private: set each package's visibility to public once, so the VM can pull without credentials.
+`.github/workflows/deploy.yml` builds the api, worker and web images for amd64 and arm64 on native runners, on every PR. On a push to `main` it pushes them to GHCR by digest and merges each into one multi-arch manifest tagged `main` and `sha-<commit>`. The packages are public (the first push from `main` already was), so the VM pulls them without credentials: `docker pull ghcr.io/sourav108/text-to-learn-api:main` works logged out.
 
 `.github/workflows/loadtest.yml` is manual only (`workflow_dispatch`): the k6 run above.
 
