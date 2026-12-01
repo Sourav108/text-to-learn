@@ -15,7 +15,10 @@ describe("PdfButton", () => {
   });
 
   it("fetches the PDF with the bearer token and saves it", async () => {
-    const fetchMock = vi.fn(async () => new Response(new Blob(["%PDF-1.4"]), { status: 200, headers: { "Content-Type": "application/pdf" } }));
+    // Bytes, not a jsdom Blob: Node 22's Response cannot read a jsdom Blob (it has no stream()).
+    const fetchMock = vi.fn(
+      async () => new Response(new TextEncoder().encode("%PDF-1.4"), { status: 200, headers: { "Content-Type": "application/pdf" } }),
+    );
     vi.stubGlobal("fetch", fetchMock);
     const createObjectURL = vi.fn(() => "blob:pdf");
     vi.stubGlobal("URL", Object.assign(URL, { createObjectURL, revokeObjectURL: vi.fn() }));
