@@ -48,6 +48,28 @@ jobs:
       - name: Image name (GHCR needs lowercase)
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/text-to-learn-${{ matrix.image }}" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v4
+        id: buildx
+      # api: the Gradle home (wrapper + dependencies) lives in a BuildKit cache mount (api/Dockerfile),
+      # which the gha layer cache does not keep. Restore it from actions/cache and inject it into the
+      # builder, so a build with unchanged Gradle files downloads nothing from Maven Central (whose
+      # 429s broke the first main build). The post step extracts it again for actions/cache to save.
+      # Caches made on main are readable by every PR; a PR's are not readable by main.
+      - name: Restore the Gradle cache (api)
+        if: matrix.image == 'api'
+        id: gradle-cache
+        uses: actions/cache@v6
+        with:
+          path: gradle-home
+          key: gradle-api-${{ matrix.arch }}-${{ hashFiles('api/build.gradle.kts', 'api/settings.gradle.kts', 'api/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-api-${{ matrix.arch }}-
+      - name: Inject the Gradle cache into BuildKit (api)
+        if: matrix.image == 'api'
+        uses: reproducible-containers/buildkit-cache-dance@v3.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          cache-map: |
+            {"gradle-home": {"target": "/gradle-home", "id": "gradle-api"}}
+          skip-extraction: ${{ steps.gradle-cache.outputs.cache-hit }}
       - if: env.PUSH == 'true'
         uses: docker/login-action@v4
         with:
