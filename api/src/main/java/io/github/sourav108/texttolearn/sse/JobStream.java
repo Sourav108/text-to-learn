@@ -39,7 +39,10 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
  * Only {@code job.finished} means the job is over; a stream that closes without it (shutdown,
  * timeout, network) should be reconnected.
  *
- * <p>Idle streams get a {@code : ping} comment every {@code keepAlive}.
+ * <p>Idle streams get a {@code : ping} comment every {@code keepAlive}. A stream that has not read
+ * its job for {@code resync} re-reads it on the next ping and sends a fresh snapshot if anything
+ * changed: with several API replicas, events reach this one over Redis, and one lost while Redis
+ * was down must not leave the client stuck.
  */
 final class JobStream implements JobEventBus.Subscriber {
 
@@ -66,7 +69,12 @@ final class JobStream implements JobEventBus.Subscriber {
   // Only touched by the stream's own thread.
   private long nextId = 1;
   private boolean first = true;
+  private long lastLoadNanos;
   private String sentStatus;
+  // Counters only go up: with several replicas, two lessons committed on different replicas can
+  // arrive in either order (one locally, one over Redis), so a delta never lowers what was sent.
+  private int sentDone;
+  private int sentFailed;
   private final Map<UUID, String> sentLessons = new HashMap<>();
 
   JobStream(UUID jobId, SseEmitter emitter, JobSnapshots snapshots, SseProperties props) {
@@ -105,6 +113,9 @@ final class JobStream implements JobEventBus.Subscriber {
         Object item = queue.poll(keepAliveMs, TimeUnit.MILLISECONDS);
         if (item == null) {
           emitter.send(SseEmitter.event().comment(" ping"));
+          if (System.nanoTime() - lastLoadNanos >= props.resync().toNanos() && !resyncIfChanged()) {
+            return;
+          }
         } else if (item == CLOSE) {
           emitter.complete();
           return;
@@ -139,11 +150,34 @@ final class JobStream implements JobEventBus.Subscriber {
     return switch (event) {
       case JobEvent.StatusChanged s -> sendSnapshotIfStatusMoved();
       case JobEvent.LessonFinished l -> sendLesson(l);
+      case JobEvent.Resync r -> resyncIfChanged();
     };
   }
 
+  /** Sends a fresh snapshot only if the job or a lesson moved since the last one sent. */
+  private boolean resyncIfChanged() throws IOException {
+    Optional<JobSnapshot> loaded = load();
+    if (loaded.isPresent() && !changed(loaded.get())) {
+      return true;
+    }
+    return send("snapshot", loaded);
+  }
+
+  private boolean changed(JobSnapshot snapshot) {
+    if (!snapshot.job().status().equals(sentStatus)
+        || snapshot.lessons().size() != sentLessons.size()) {
+      return true;
+    }
+    return snapshot.lessons().stream().anyMatch(l -> !l.status().equals(sentLessons.get(l.id())));
+  }
+
+  private Optional<JobSnapshot> load() {
+    lastLoadNanos = System.nanoTime();
+    return snapshots.load(jobId);
+  }
+
   private boolean sendSnapshotIfStatusMoved() throws IOException {
-    Optional<JobSnapshot> snapshot = snapshots.load(jobId);
+    Optional<JobSnapshot> snapshot = load();
     if (snapshot.isPresent() && snapshot.get().job().status().equals(sentStatus)) {
       return true; // already sent (the event raced a snapshot)
     }
@@ -159,20 +193,21 @@ final class JobStream implements JobEventBus.Subscriber {
       return true; // the snapshot already showed it
     }
     sentLessons.put(l.lessonId(), l.status());
+    sentDone = Math.max(sentDone, l.doneLessons());
+    sentFailed = Math.max(sentFailed, l.failedLessons());
     String name = "SUCCEEDED".equals(l.status()) ? "lesson.completed" : "lesson.failed";
     emitter.send(
         SseEmitter.event()
             .id(String.valueOf(nextId++))
             .name(name)
             .data(
-                new LessonDelta(
-                    l.lessonId(), l.status(), l.totalLessons(), l.doneLessons(), l.failedLessons()),
+                new LessonDelta(l.lessonId(), l.status(), l.totalLessons(), sentDone, sentFailed),
                 MediaType.APPLICATION_JSON));
     return true;
   }
 
   private boolean sendSnapshot(String name) throws IOException {
-    return send(name, snapshots.load(jobId));
+    return send(name, load());
   }
 
   /** Sends a snapshot event; finishes the stream if the job is terminal (or gone). */
@@ -183,6 +218,8 @@ final class JobStream implements JobEventBus.Subscriber {
     }
     JobSnapshot snapshot = loaded.get();
     sentStatus = snapshot.job().status();
+    sentDone = snapshot.job().doneLessons();
+    sentFailed = snapshot.job().failedLessons();
     sentLessons.clear();
     snapshot.lessons().forEach(l -> sentLessons.put(l.id(), l.status()));
     SseEmitter.SseEventBuilder event =

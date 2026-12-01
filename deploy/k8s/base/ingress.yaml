@@ -1,0 +1,44 @@
+# One origin for the browser: /api/... goes to the API (prefix stripped, as the Vite dev server's
+# proxy does), everything else to the web app. The API has no CORS configuration and needs none.
+# Ingress controller: Traefik, which k3s ships. No host rule, so it answers on any host name
+# (the Cloudflare Tunnel's, or localhost on k3d).
+#
+# Two Ingress objects because Traefik applies a middleware to a whole Ingress: only /api strips.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: strip-api
+spec:
+  stripPrefix:
+    prefixes: ["/api"]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+  annotations:
+    # <namespace>-<name>@kubernetescrd; the overlay's namespace is ttl.
+    traefik.ingress.kubernetes.io/router.middlewares: ttl-strip-api@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+    - http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service: {name: api, port: {name: http}}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: web
+spec:
+  ingressClassName: traefik
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: {name: web, port: {name: http}}

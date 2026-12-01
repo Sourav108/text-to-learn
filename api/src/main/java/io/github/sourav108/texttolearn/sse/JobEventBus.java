@@ -11,12 +11,13 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
- * In-process fan-out of job events to the SSE streams connected to this API instance (Milestone 2
- * runs one replica; Milestone 4 adds Redis pub/sub across replicas, see PLAN.md).
+ * Fan-out of job events to the SSE streams connected to this API instance, and through a {@link
+ * Relay} (Redis pub/sub, {@link RedisJobEventRelay}) to the streams on every other replica.
  *
  * <p>Events are delivered only after the publishing transaction commits, so a stream never sees a
  * change that was rolled back, and a snapshot it then reads from Postgres already contains it.
- * Delivery must not block the publisher (a Kafka listener thread): subscribers only enqueue.
+ * Delivery must not block the publisher (a Kafka listener thread): subscribers only enqueue, and
+ * the relay hands events to its own thread.
  */
 @Component
 public class JobEventBus {
@@ -36,7 +37,19 @@ public class JobEventBus {
     void close();
   }
 
+  /** Carries this replica's events to the others. Must not block and never throw. */
+  @FunctionalInterface
+  public interface Relay {
+    void relay(JobEvent event);
+  }
+
   private final ConcurrentMap<UUID, Set<Subscriber>> subscribers = new ConcurrentHashMap<>();
+  private volatile Relay relay = event -> {};
+
+  /** Sets the relay to the other replicas (none by default: a single replica). */
+  public void setRelay(Relay relay) {
+    this.relay = relay;
+  }
 
   public Subscription subscribe(UUID jobId, Subscriber subscriber) {
     subscribers.computeIfAbsent(jobId, k -> ConcurrentHashMap.newKeySet()).add(subscriber);
@@ -67,7 +80,28 @@ public class JobEventBus {
     }
   }
 
+  /** Delivers locally, then to the other replicas. */
   void publish(JobEvent event) {
+    deliver(event);
+    try {
+      relay.relay(event);
+    } catch (RuntimeException e) {
+      log.warn("job event relay failed job={}: {}", event.jobId(), e.toString());
+    }
+  }
+
+  /**
+   * Tells every stream on this replica to re-read its job: events from other replicas may have been
+   * lost (the relay's subscription was down).
+   */
+  public void resyncAll() {
+    subscribers.keySet().forEach(jobId -> deliver(new JobEvent.Resync(jobId)));
+  }
+
+  /**
+   * Delivers to the streams on this replica only (an event from another replica, via the relay).
+   */
+  public void deliver(JobEvent event) {
     Set<Subscriber> set = subscribers.get(event.jobId());
     if (set == null) {
       return;

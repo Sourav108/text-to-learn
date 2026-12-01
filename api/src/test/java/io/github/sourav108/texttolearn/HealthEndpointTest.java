@@ -45,4 +45,11 @@ class HealthEndpointTest {
     assertThat(api.get("/actuator/env", TestJwts.valid("auth0|health-test")).statusCode())
         .isEqualTo(404);
   }
+
+  @Test
+  void metricsAreNeverServedOnTheSharedPort() {
+    // Without a separate management port (compose, tests), nobody gets /actuator/prometheus.
+    assertThat(api.get("/actuator/prometheus", TestJwts.valid("auth0|health-test")).statusCode())
+        .isEqualTo(403);
+  }
 }

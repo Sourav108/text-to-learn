@@ -1,0 +1,35 @@
+# The OCI Always Free VM (k3s, arm64): images from GHCR and real providers.
+#
+# Image tags: the deploy job pins them to the commit it built (`kustomize edit set image`); `main`
+# here is the moving tag CI pushes on every merge.
+#
+# Create these Secrets once, out of band (never committed):
+#   kubectl -n ttl create secret generic postgres --from-literal=username=texttolearn --from-literal=password=...
+#   kubectl -n ttl create secret generic grafana --from-literal=admin-password=...
+#   kubectl -n ttl create secret generic worker-secrets --from-literal=GEMINI_API_KEY=... --from-literal=GROQ_API_KEY=...
+#   kubectl -n ttl create secret generic api-secrets --from-literal=YOUTUBE_API_KEY=...   # optional
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ttl
+resources:
+  - ../../base
+images:
+  - {name: ghcr.io/sourav108/text-to-learn-api, newTag: main}
+  - {name: ghcr.io/sourav108/text-to-learn-worker, newTag: main}
+  - {name: ghcr.io/sourav108/text-to-learn-web, newTag: main}
+patches:
+  # A moving tag must be pulled on every rollout, or a node keeps its old `main`.
+  - target: {kind: Deployment, name: "api|worker|web"}
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Always
+configMapGenerator:
+  - name: api-config
+    literals:
+      # Replace with the Auth0 tenant and API identifier (public values, not secrets).
+      - AUTH0_ISSUER_URI=https://YOUR-TENANT.auth0.com/
+      - AUTH0_AUDIENCE=https://api.text-to-learn
+  - name: worker-config
+    literals:
+      - LLM_PROVIDERS=gemini,groq

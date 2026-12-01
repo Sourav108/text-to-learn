@@ -1,0 +1,41 @@
+# Alerting rules on the metrics the services already export. No Alertmanager is deployed: these
+# show as firing in Prometheus and in the Grafana dashboard.
+groups:
+  - name: text-to-learn
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.job }} replica {{ $labels.instance }} is not being scraped"
+      - alert: WorkerDeadLetters
+        expr: sum(increase(ttl_worker_dlq_records_total[15m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Worker sent records to a DLQ in the last 15 minutes"
+      - alert: ProviderBreakerOpen
+        # 0 closed, 1 half-open, 2 open (worker/internal/metrics).
+        expr: max by (provider) (ttl_worker_breaker_state) == 2
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Circuit breaker for {{ $labels.provider }} open for 5 minutes"
+      - alert: RateLimiterFailingOpen
+        expr: sum(rate(ttl_ratelimit_fail_open_total[5m])) > 0 or sum(rate(ttl_worker_rate_limit_fail_open_total[5m])) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis unavailable: rate limiters are failing open"
+      - alert: SseFanoutDropping
+        expr: sum(rate(ttl_sse_fanout_dropped_total[5m])) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Job events are not reaching other API replicas (Redis); streams fall back to periodic re-reads"
+      - alert: ApiServerErrors
+        expr: sum(rate(http_server_requests_seconds_count{job="api",status=~"5.."}[5m])) > 0.1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "API is answering 5xx"

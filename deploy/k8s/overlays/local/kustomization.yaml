@@ -1,0 +1,37 @@
+# Local k3d cluster (deploy/k8s/local/up.sh): locally built images, the fake LLM provider, dev
+# credentials, and the e2e token issuer (a static JWKS, like the compose e2e override) in place of
+# Auth0. The API runs its production JWT decoder against it unchanged.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ttl
+resources:
+  - ../../base
+  - jwks.yaml
+images:
+  # Built and imported by up.sh; IfNotPresent (not :latest), so nothing is pulled.
+  - {name: ghcr.io/sourav108/text-to-learn-api, newName: ttl/api, newTag: dev}
+  - {name: ghcr.io/sourav108/text-to-learn-worker, newName: ttl/worker, newTag: dev}
+  - {name: ghcr.io/sourav108/text-to-learn-web, newName: ttl/web, newTag: dev}
+configMapGenerator:
+  - name: api-config
+    literals:
+      - AUTH0_ISSUER_URI=http://jwks/
+      - AUTH0_AUDIENCE=https://api.text-to-learn.e2e
+  - name: worker-config
+    literals:
+      - LLM_PROVIDERS=fake
+      # As in the compose CI job: slow enough that the SSE stream sees lessons finish one by one,
+      # with injected faults so runs go through retries and repair.
+      - FAKE_LATENCY=500ms
+      - FAKE_FAILURE_RATE=0.2
+      - FAKE_INVALID_JSON_RATE=0.3
+      - MAX_ATTEMPTS=10
+      - RETRY_BASE_DELAY=50ms
+      - RETRY_MAX_DELAY=200ms
+      - FAKE_RPM=600
+secretGenerator:
+  # Local development values only.
+  - name: postgres
+    literals: [username=texttolearn, password=texttolearn]
+  - name: grafana
+    literals: [admin-password=admin]

@@ -49,7 +49,11 @@ class JobStreamShutdownTest {
   }
 
   private static final SseProperties PROPS =
-      new SseProperties(Duration.ofSeconds(30), Duration.ofMinutes(30), Duration.ofSeconds(3));
+      new SseProperties(
+          Duration.ofSeconds(30),
+          Duration.ofMinutes(30),
+          Duration.ofSeconds(3),
+          Duration.ofSeconds(60));
 
   /** A GENERATING job with no lessons yet. */
   private static JobSnapshots generating(UUID jobId) {
