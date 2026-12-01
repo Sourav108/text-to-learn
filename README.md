@@ -2,13 +2,53 @@
 
 A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgres and Redis. The design, decisions and milestones are in [`PLAN.md`](PLAN.md).
 
-**Status: Milestones 0–4 and 6 part A done; Milestone 5 (deploy) not started.** Generation is asynchronous end to end; there is no synchronous path.
-- The API stores courses in Postgres, validates Auth0 JWTs, and serves `POST /courses`, `GET /courses`, `GET /courses/{id}`, `GET /lessons/{id}`, `GET /jobs/{id}`, `GET /jobs/{id}/events` (SSE) and `GET /jobs/{id}/calls` (the job's LLM calls).
-- A minimal web client (`web/`, Milestone 6 part A) follows generation live and renders lessons.
+**Status: Milestones 0–4 and 6 done; Milestone 5 (deploy) not started.** Generation is asynchronous end to end; there is no synchronous path.
+- The API stores courses in Postgres, validates Auth0 JWTs, and serves `POST /courses`, `GET /courses`, `GET /courses/{id}` (with module videos), `GET /lessons/{id}`, `GET /lessons/{id}/pdf`, `GET /jobs/{id}`, `GET /jobs/{id}/events` (SSE) and `GET /jobs/{id}/calls` (the job's LLM calls).
+- A minimal web client (`web/`) follows generation live, renders lessons, downloads them as PDF and shows each module's videos.
 - Kafka topics are declared once in [`deploy/kafka/topics.txt`](deploy/kafka/topics.txt) and created by `create-topics.sh` (the compose `kafka-init` service). Applications never create topics.
-- **Pipeline:** `POST /courses` returns `202` at once and writes `course.requested` to a transactional outbox; a relay publishes it. The Go worker (a Kafka consumer group) generates the outline and publishes `course.outlined`. The API stores modules and QUEUED lessons and fans out one `lesson.requested` per lesson. Workers generate lessons in parallel and publish `lesson.completed`. The API stores each result, counts it, and finishes the job as COMPLETED, PARTIAL (some lessons failed) or FAILED (all failed). Every transition is a conditional update, so duplicate events change nothing.
+- **Pipeline:** `POST /courses` returns `202` at once and writes `course.requested` to a transactional outbox; a relay publishes it. The Go worker (a Kafka consumer group) generates the outline and publishes `course.outlined`. The API stores modules and QUEUED lessons and fans out one `lesson.requested` per lesson, then looks up one YouTube search per module in the background. Workers generate lessons in parallel and publish `lesson.completed`. The API stores each result, counts it, and finishes the job as COMPLETED, PARTIAL (some lessons failed) or FAILED (all failed). Every transition is a conditional update, so duplicate events change nothing.
 - **Progress over SSE:** a snapshot on connect, then one event per finished lesson and per status change, with a `: ping` keep-alive every 15 s. A reconnect never needs replay.
 - The worker uses the **fake** provider by default and Gemini when configured, and validates every LLM output and every event against `contracts/`. It retries failed calls with backoff and jitter and repairs invalid output once per attempt; tasks that still fail are dead-lettered, and an admin endpoint replays dead-lettered records. Providers form a failover chain (Gemini, then Groq), each behind its own circuit breaker, and a global per-provider rate limiter in Redis keeps calls inside each model's requests-per-minute limit. Every LLM call is recorded with its tokens and an **estimated** cost (see [Cost controls](#cost-controls)).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  B["Browser<br/>React + Vite"] -- "/api (same origin)<br/>REST + SSE" --> API
+  subgraph API["API · Spring Boot (sole writer of state)"]
+    direction TB
+    C["controllers<br/>courses, lessons, jobs, PDF"]
+    O["outbox relay"]
+    L["Kafka consumers<br/>outline, lesson results"]
+    V["video lookup<br/>(after commit)"]
+  end
+  API <--> PG[("Postgres<br/>courses, lessons, jobs,<br/>outbox, llm_calls, video_cache")]
+  API -. "rate limit<br/>(fails open)" .-> R[("Redis")]
+  O -- "course.requested<br/>lesson.requested" --> K[["Kafka (KRaft)"]]
+  K -- "course.outlined<br/>lesson.completed" --> L
+  K <--> W["Go workers<br/>consumer group ttl-worker<br/>validate · repair · retry · DLQ"]
+  W -. "RPM limiter<br/>(fails open)" .-> R
+  W --> P1["Gemini"]
+  W -. "failover" .-> P2["Groq"]
+  W -. "tests, benchmarks" .-> P3["fake provider"]
+  V -- "search.list<br/>(key server-side)" --> YT["YouTube Data API"]
+```
+
+- **One writer.** Only the API writes Postgres; the worker has no database driver and reports through Kafka. Every state change is a conditional update, so a redelivered event is a no-op.
+- **Nothing synchronous between them.** The API never calls the worker: `POST /courses` commits a job and an outbox row in one transaction and returns `202`; the relay publishes after commit.
+- **Contracts first.** `contracts/` holds the JSON Schemas for every Kafka event and LLM output; both services validate against the same files.
+- Design, trade-offs and what changed while building: [`PLAN.md`](PLAN.md); its [Known Limitations](PLAN.md#known-limitations) lists what is knowingly not handled. Decisions: [`docs/adr/`](docs/adr/README.md). A recording walkthrough: [`docs/demo-script.md`](docs/demo-script.md).
+
+## Results
+
+Every number below comes from the **fake LLM provider**. Free-tier Gemini and Groq rate limits would otherwise set the pace, and the numbers would measure the vendor's limiter, not this system. Each number states its fake-provider settings.
+
+| What | Result | How it was measured |
+|---|---|---|
+| **Zero lost jobs under worker kills** | **16 courses, 5 SIGKILLs mid-generation, zero lessons lost, in each of six CI runs: 245–316 lessons per run.** Every run ended with 16/16 courses COMPLETED, every lesson SUCCEEDED and nothing left QUEUED (largest run: [46423786092](https://github.com/Sourav108/text-to-learn/actions/runs/46423786092)). | `chaos/kill-worker.sh` in the `chaos` CI job: two workers, a worker SIGKILLed after 8 s then every 20 s, 5 times; fake latency 1 s, 3 partitions at a time per worker. The lesson count varies per run because the fake outline's shape does. |
+| **p95 API latency under load** (single laptop, not a server figure) | `POST /courses` **10.7 ms**, `GET /courses/{id}` **6.3 ms**, `GET /courses` **5.4 ms** (median 5.0 / 2.3 / 2.0 ms); 6,135 requests at 36.7/s, 0% errors. **Measured on one laptop running both k6 and the full stack** (Docker Desktop, Apple Silicon): load generator and system under test share the CPU, there is no network hop, and nothing else is representative of a deployed server. Treat it as a regression baseline, not capacity. | `loadtest/run.sh` (k6 1.8.3), 30 VUs for 2 min, 200 users. Fake provider: 1 s per call, 5% failures, 5% invalid JSON. Generation ran throughout and afterwards: all 50 courses COMPLETED (965 lessons, 0 failed), the last 416 s after the first request, median 176 s per course (a 12-partition backlog; one worker at 12 calls at a time). See [Load test](#load-test-k6). |
+| **Course dedupe** | **Six wording variants per topic always collapsed to one course:** 50 topics × 6 variants (case, spacing, punctuation, quotes) produced exactly 50 courses, and no variant started a second generation. | Same run: Zipf (s = 1) over the 50 topics. The hit rate from that run is not quoted as a result: with a fixed topic list it is about 1 − topics/requests, a property of the test list rather than the system. Real traffic with a long tail of topics will join far less often. `GET /admin/cost-report` reports the live rate. |
+| **Estimated LLM cost per course** | **≈ $0.06** on Gemini 3.1 Flash-Lite, **≈ $0.025** on Groq `gpt-oss-120b` (paid list prices); **$0 billed** on the free tiers used here. With dedupe hit rate *h*, cost per request is (1 − *h*) × that. | An **estimate from planning figures**, not measured: no real-provider calls have been logged yet. Typical course = 1 outline + 15 lessons = 16 calls, ≈ 31.5k input + 30.5k output tokens (PLAN.md, Free-tier budget), +10% for retries and repairs, priced with `ttl.cost.prices`. Replace with `GET /admin/cost-report` once real calls are logged. |
 
 ## Repository layout
 
@@ -21,7 +61,9 @@ A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgre
 | `deploy/kafka/` | `topics.txt` (the single topic declaration), `create-topics.sh` and its test. |
 | `web/` | React + Vite + TypeScript client: sign-in, prompt form, course list, live progress over SSE, lesson viewer, engineering panel. See [`web/README.md`](web/README.md). |
 | `chaos/` | Kill-worker and provider-outage tests against the compose stack (CI job `chaos`). See [`chaos/README.md`](chaos/README.md). |
-| `.github/workflows/ci.yml` | Lint + tests for api and worker, contract validation, compose smoke test. |
+| `loadtest/` | k6 load test (`loadtest/k6/courses.js`) and its runner `loadtest/run.sh`; manual workflow `loadtest.yml`. See [Load test](#load-test-k6). |
+| `docs/` | [`adr/`](docs/adr/README.md): architecture decision records (outbox, lesson-id keying, provider failover, shared courses). [`demo-script.md`](docs/demo-script.md): how to record a course generating end to end. |
+| `.github/workflows/` | `ci.yml`: every PR (lint, tests, contracts, web, compose e2e, chaos). `loadtest.yml`: manual k6 run. |
 
 ## Prerequisites
 
@@ -33,6 +75,19 @@ A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgre
 Without a local JDK or Go, use the container commands in [Without local toolchains](#without-local-toolchains).
 
 ## Run it locally
+
+### Quick start: the whole app in a browser
+
+Needs Docker and Node 22+. No API keys: the worker uses the fake provider.
+
+```sh
+deploy/compose/e2e/jwt.sh keys                       # throwaway signing key for local sign-in
+FAKE_LATENCY=1s docker compose -f deploy/compose/docker-compose.yml \
+  -f deploy/compose/docker-compose.e2e.yml --profile apps up -d --build --wait
+cd web && npm ci && npm run dev                      # http://localhost:5173
+```
+
+Sign in with any name (dev sign-in), enter a topic, and watch the course generate. Add `YOUTUBE_API_KEY=...` to the compose command for real module videos. For real lessons set `LLM_PROVIDERS=gemini,groq` with `GEMINI_API_KEY` and `GROQ_API_KEY`; see [Run the worker](#3-run-the-worker) for the free-tier limits. The steps below run each part on its own.
 
 ### 1. Start the infrastructure
 
@@ -66,8 +121,9 @@ Tests start their own Postgres and Kafka (with the topics from `topics.txt`) wit
 | Endpoint | Auth | What it does |
 |---|---|---|
 | `POST /courses` | Bearer, header `Idempotency-Key` (kept 24h) | Body `{"topic": "..."}`. Returns `202 {jobId, courseId, deduplicated}`. Equivalent topics share one course; a failed course is retried by the next request. `409 {jobId, courseId}` if this would start a second generation while one the user requested is still running; `429` with `Retry-After` past the per-user rate limit or daily generation quota (see [Cost controls](#cost-controls)). |
-| `GET /courses/{id}` | Bearer, enrolled users | Course structure, lesson summaries, and `currentJobId` (the job to follow) |
+| `GET /courses/{id}` | Bearer, enrolled users | Course structure, lesson summaries, and `currentJobId` (the job to follow). Each module has `videos` (cached YouTube results, possibly empty) and `videoSearchUrl` (see [Videos](#videos-youtube)). |
 | `GET /lessons/{id}` | Bearer, enrolled users | One lesson with its content (`contracts/llm/lesson-content`) and `generatedBy` (`{provider, model}` whose output was accepted; null until SUCCEEDED) |
+| `GET /lessons/{id}/pdf` | Bearer, enrolled users | The lesson as an A4 PDF, generated on the server per request: content, MCQs, an answer key on its own page, and the module's videos or search link. `409` if the lesson has no content (`lessonStatus` says why) or a content version the renderer doesn't know. Fonts are the embedded Liberation TTFs: Latin, Greek and Cyrillic render; CJK, Devanagari and emoji do not. |
 | `GET /jobs/{id}` | Bearer, requester or enrolled users | Job status and lesson counts (`doneLessons` succeeded, `failedLessons` failed); `error` says why a job failed or is PARTIAL. A running job with no progress for 1 hour (`TTL_JOB_MAX_AGE`; nothing since relay publish, the outline or the last lesson result for that long, or, while still QUEUED, created that long ago) is failed with `TIMED_OUT` when read, so a lost lesson result cannot leave it running forever. |
 | `GET /jobs/{id}/events` | Bearer, requester or enrolled users | SSE progress stream, see below |
 | `POST /admin/dlq/replay` | Bearer with the `admin:dlq` permission | Re-publishes dead-lettered records to their source topic. Query: `jobId` (optional), `topic` (one source or `.dlq` topic; all four if omitted), `dryRun` (**default `true`**: report only). See [Reliability](#reliability). |
@@ -114,6 +170,16 @@ All money figures are **estimates**: tokens priced at the paid-tier list prices 
 - **Calls and cost** (`llm_calls`, V7): every call in a `course.outlined` or `lesson.completed` event's usage, with provider, model, tokens, latency, outcome and the estimated cost at write time. A redelivered event is counted once; a redelivered task (a new event) is counted again, because it made real calls. Each call belongs to a job, so to a course, and to the user who requested that job: users who joined via dedupe cost nothing.
 - **Dedupe** (`course_requests`, V7): every decided `POST /courses` is `GENERATED`, `RETRIED` or `DEDUPLICATED`. The hit rate is `DEDUPLICATED / all`; each hit saved the tokens and estimated cost of the generation it joined.
 - **Report:** `GET /admin/cost-report` (above) sums all of this over a time range.
+
+#### Videos (YouTube)
+
+Each module's outline carries a `videoQuery`. After the API applies a `course.outlined` (outside its transaction, on a background virtual thread), it looks up **one YouTube search per distinct module query** and caches the results in `video_cache` (V8), keyed by the normalised query (NFKC, lowercase, whitespace collapsed). A redelivered outline, or another course with the same queries, reads the cache and costs no quota.
+
+- **Key:** `YOUTUBE_API_KEY`, read by the API only and sent in the `x-goog-api-key` header (never in a URL, log or response). The web client never sees it: it only gets the cached results. Empty (the default, and in CI) turns lookups off.
+- **Never fails a lesson.** Lookups run after fan-out has committed, so YouTube cannot block or fail generation. A module with nothing cached (lookups off, still pending, an error, or quota exhausted) has `videos: []` and a `videoSearchUrl`, which the UI shows as a "Find videos" link.
+- **Quota:** the free 10,000 units/day buys 100 searches. On `quotaExceeded` the API writes nothing and skips every search until the next midnight Pacific (YouTube's reset), so an exhausted day costs one failed call per API replica (the block is in memory, so a restart costs one more), not one per module. Other errors are logged and counted, and that query is not tried again for 10 minutes.
+- **Catching up:** the lookup is fire-and-forget, so a restart mid-lookup, an error or an exhausted quota can leave modules without videos. Reading the course (`GET /courses/{id}`) starts a lookup for modules with nothing cached, bounded by the cache, the quota block, the error backoff and one search per query in flight.
+- **Settings:** `YOUTUBE_BASE_URL`, and in `application.yml` `ttl.youtube.max-results` (3), `timeout` (5 s) and `cache-ttl` (30 days). Metric: `ttl.youtube.lookups{outcome}` (`searched`, `cached`, `quota_exceeded`, `skipped_quota`, `skipped_error`, `error`, `in_flight`).
 
 ### 3. Run the worker
 
@@ -180,7 +246,7 @@ curl localhost:8081/readyz
 
 ### End-to-end test (also runs in CI)
 
-Posts a topic, follows `GET /jobs/{id}/events` until the job finishes, and checks that the events arrive in order with every lesson accounted for. It then reads every `GET /lessons/{id}` (validated against `contracts/llm/lesson-content`), checks Postgres and the outbox, reconnects to the finished job, and checks access control. All of this runs through the real worker (fake provider). A throwaway key signs the tokens, and a static JWKS container stands in for Auth0, so the API's production JWT validation runs unchanged. Needs `openssl`, `perl`, `jq` and Node (`npm ci` in `contracts/`). CI sets `FAKE_LATENCY=500ms`, so the stream sees lessons finish one by one, and injects faults (`FAKE_FAILURE_RATE=0.2`, `FAKE_INVALID_JSON_RATE=0.3`, `MAX_ATTEMPTS=10`, short backoffs): the test then also checks the worker's metrics show retries or repairs, and the course must still complete.
+Posts a topic, follows `GET /jobs/{id}/events` until the job finishes, and checks that the events arrive in order with every lesson accounted for. It then reads every `GET /lessons/{id}` (validated against `contracts/llm/lesson-content`) and one `GET /lessons/{id}/pdf`, checks Postgres and the outbox, reconnects to the finished job, and checks access control. All of this runs through the real worker (fake provider). A throwaway key signs the tokens, and a static JWKS container stands in for Auth0, so the API's production JWT validation runs unchanged. Needs `openssl`, `perl`, `jq` and Node (`npm ci` in `contracts/`). CI sets `FAKE_LATENCY=500ms`, so the stream sees lessons finish one by one, and injects faults (`FAKE_FAILURE_RATE=0.2`, `FAKE_INVALID_JSON_RATE=0.3`, `MAX_ATTEMPTS=10`, short backoffs): the test then also checks the worker's metrics show retries or repairs, and the course must still complete.
 
 ```sh
 deploy/compose/e2e/jwt.sh keys
@@ -193,6 +259,22 @@ TOKEN=$(deploy/compose/e2e/jwt.sh token "e2e|me")   # for your own curl calls
 docker compose -f deploy/compose/docker-compose.yml run --rm --no-deps \
   --entrypoint /kafka-setup/test-create-topics.sh kafka-init
 ```
+
+### Load test (k6)
+
+Not part of PR CI. Run it locally, or with the manual **loadtest** workflow (Actions → loadtest → Run workflow), which prints the same table to the job summary and uploads the results. It refuses to run unless the worker uses the fake provider.
+
+```sh
+deploy/compose/e2e/jwt.sh keys
+FAKE_LATENCY=1s FAKE_LATENCY_JITTER=500ms FAKE_FAILURE_RATE=0.05 FAKE_INVALID_JSON_RATE=0.05 \
+  docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml \
+  -f deploy/compose/docker-compose.loadtest.yml --profile apps up -d --build --wait
+loadtest/run.sh                      # VUS=30 HOLD=2m USERS=200 ZIPF_S=1.0 by default
+```
+
+`run.sh` mints tokens for `USERS` simulated users, runs k6 in a container on the compose network, then reads `GET /admin/cost-report` for the run's time window. Each iteration posts a topic (Zipf over 50 topics × 6 wording variants), polls `GET /courses/{id}` three times and reads `GET /courses`. `409` (that user already has a generation running) and `429` are expected answers, not errors. The load-test override raises the per-user daily quota and token bucket. Otherwise most requests would be fast `429`s and the run would measure the limiter, not the API. Results go to `loadtest/out/<timestamp>/` (git-ignored). The thresholds (p95 < 1 s for `POST /courses`, < 500 ms for the reads, < 1% errors) catch regressions. They are not an SLO.
+
+The numbers in [Results](#results) come from one laptop run with the stack on the same machine. On a shared CI runner expect them to be higher and noisier. PLAN.md asks for the load generator off the box under test, which only matters once there is a deployed box (M5).
 
 ### Stop
 
@@ -225,6 +307,8 @@ docker run --rm -v "$PWD":/src -w /src/worker golangci/golangci-lint:v2.15.0 gol
 - **compose:** brings up the full stack (with the e2e issuer) and fails unless every container reports healthy and `kafka-init` succeeded. It then checks `create-topics.sh` against the broker and runs the end-to-end test above.
 - **chaos:** the same stack with a second worker; runs `chaos/kill-worker.sh` (SIGKILL workers mid-generation, zero lost jobs) and `chaos/provider-outage.sh` (primary fails every call, the secondary carries the course).
 
+`.github/workflows/loadtest.yml` is manual only (`workflow_dispatch`): the k6 run above.
+
 ## How this was built
 
 With Claude Code. `PLAN.md` is the design and the brief Claude Code works from; `PLAN-REVIEW.md` is a review of that plan whose changes were folded in before building. Work went one milestone part per branch and PR, and a PR merges only when every CI job is green, compose and chaos included.
@@ -235,4 +319,4 @@ Milestones 0–4 and 6 part A were built without subagents. From here on the pro
 - **reviewer:** read-only; checks a diff against `PLAN.md`, `contracts/` and the reliability rules and reports findings.
 - **test-runner:** runs the api, worker, contracts and web checks and reports; it fixes nothing.
 
-This is a small, new setup, not a proven one: no milestone has been built with it yet. The reviewer is read-only by its instructions and its tool list (no edit tools), not by a sandbox, since it needs Bash to read diffs. CI, not the agents, decides whether a PR can merge.
+Milestone 6 part B was the first built with it: the work was done in the main session, and the **reviewer** subagent reviewed the diff before the PR was opened. The reviewer is read-only by its instructions and its tool list (no edit tools), not by a sandbox, since it needs Bash to read diffs. CI, not the agents, decides whether a PR can merge.

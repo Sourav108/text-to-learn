@@ -4,6 +4,7 @@ import { ApiError, api } from "../api/client";
 import { TERMINAL_JOB, type JobCalls, type LessonStatus } from "../api/types";
 import { useAuth } from "../auth/auth";
 import { EngPanel } from "../components/EngPanel";
+import { ModuleVideos } from "../components/ModuleVideos";
 import { ErrorBox, Loading } from "../components/ErrorBox";
 import { StatusBadge } from "../components/StatusBadge";
 import { useAsync } from "../components/useAsync";
@@ -108,6 +109,7 @@ export function CoursePage() {
                 );
               })}
             </ol>
+            <ModuleVideos module={m} />
           </section>
         ))}
       </div>

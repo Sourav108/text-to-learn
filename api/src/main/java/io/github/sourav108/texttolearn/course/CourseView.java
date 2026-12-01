@@ -1,5 +1,6 @@
 package io.github.sourav108.texttolearn.course;
 
+import io.github.sourav108.texttolearn.youtube.Video;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -20,13 +21,20 @@ public record CourseView(
     OffsetDateTime createdAt,
     List<ModuleView> modules) {
 
-  /** A module and its lesson summaries, in position order. */
+  /**
+   * A module and its lesson summaries, in position order. {@code videos}: the cached YouTube
+   * results for {@code videoQuery}, empty when none are cached (lookup pending, off, failed or out
+   * of quota). {@code videoSearchUrl}: a YouTube search for the same query, always present when
+   * there is a query, for clients to show when {@code videos} is empty.
+   */
   public record ModuleView(
       UUID id,
       int position,
       String title,
       List<String> objectives,
       String videoQuery,
+      List<Video> videos,
+      String videoSearchUrl,
       List<LessonSummary> lessons) {}
 
   /** A lesson without its content. */

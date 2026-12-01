@@ -12,7 +12,8 @@ import org.springframework.test.context.ActiveProfiles;
  * Full application on a random port, with Testcontainers Postgres and Kafka (topics from
  * deploy/kafka/topics.txt), locally signed JWTs and the {@link FakeWorker}. No Go worker runs:
  * tests either let the fake worker answer a topic ({@link FakeWorker#serve}) or play the worker's
- * part by producing its events. All such tests share one cached context and one set of containers.
+ * part by producing its events. YouTube is a {@link FakeYouTube}. All such tests share one cached
+ * context and one set of containers.
  */
 @Target(ElementType.TYPE)
 @Retention(RetentionPolicy.RUNTIME)
@@ -30,6 +31,7 @@ import org.springframework.test.context.ActiveProfiles;
   KafkaTestConfig.class,
   TestJwtConfig.class,
   RecordingPublisherConfig.class,
-  FakeWorkerConfig.class
+  FakeWorkerConfig.class,
+  FakeYouTubeConfig.class
 })
 public @interface IntegrationTest {}

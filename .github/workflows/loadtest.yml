@@ -1,0 +1,67 @@
+name: loadtest
+
+# Manual only: k6 against the compose stack with the fake LLM provider (loadtest/run.sh). Not part
+# of PR CI: a few minutes of load per PR would add time and noise, and shared runners make the
+# absolute numbers only indicative. Run it before quoting numbers, or after a change to a hot path.
+on:
+  workflow_dispatch:
+    inputs:
+      vus:
+        description: Virtual users at peak
+        default: "30"
+      hold:
+        description: Time at peak (k6 duration)
+        default: 2m
+      fake_latency:
+        description: Fake provider latency per call
+        default: 1s
+
+permissions:
+  contents: read
+
+jobs:
+  k6:
+    name: k6 (fake provider)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FAKE_LATENCY: ${{ inputs.fake_latency }}
+      FAKE_LATENCY_JITTER: 500ms
+      FAKE_FAILURE_RATE: "0.05"
+      FAKE_INVALID_JSON_RATE: "0.05"
+      VUS: ${{ inputs.vus }}
+      HOLD: ${{ inputs.hold }}
+      OUT: ${{ github.workspace }}/loadtest-out
+      COMPOSE: >-
+        docker compose -f deploy/compose/docker-compose.yml
+        -f deploy/compose/docker-compose.e2e.yml
+        -f deploy/compose/docker-compose.loadtest.yml --profile apps
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate a throwaway signing key and its JWKS
+        run: deploy/compose/e2e/jwt.sh keys
+      - name: Start infra and apps (fake provider), wait for healthchecks
+        run: $COMPOSE up -d --build --wait --wait-timeout 300
+      - name: k6
+        run: loadtest/run.sh
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## k6 against the fake provider"
+            echo "FAKE_LATENCY=$FAKE_LATENCY (jitter $FAKE_LATENCY_JITTER), failure $FAKE_FAILURE_RATE, invalid JSON $FAKE_INVALID_JSON_RATE, VUS=$VUS, HOLD=$HOLD"
+            [ -f "$OUT/k6.txt" ] && cat "$OUT/k6.txt"
+            if [ -f "$OUT/cost-report.json" ]; then
+              echo '```json'
+              jq '.dedupe' "$OUT/cost-report.json"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: loadtest
+          path: ${{ env.OUT }}
+      - name: Logs on failure
+        if: failure()
+        run: $COMPOSE logs --no-color --tail 200

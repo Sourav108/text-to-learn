@@ -395,8 +395,8 @@ text-to-learn/
 │   ├── terraform/oci/         # VCN, A1 instance, block volume, budget alert
 │   └── observability/         # prometheus rules, grafana dashboards JSON
 ├── loadtest/k6/ + chaos/      # k6 scripts, kill-worker script
-├── docs/adr/                  # 001-kafka-kraft, 002-outbox, 003-api-owns-state,
-│                              # 004-groq-failover, 005-course-dedupe, 006-fake-provider
+├── docs/adr/                  # 001-transactional-outbox, 002-lesson-id-keying,
+│                              # 003-provider-failover, 004-shared-courses
 └── .github/workflows/
     ├── ci.yml                 # one workflow, jobs: api, worker, contracts, compose (+ web from M6)
     ├── deploy.yml             # M5: build arm64 images, push to GHCR, deploy to k3s
@@ -454,6 +454,7 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
    - **Also:** Redis pub/sub SSE fan-out across API replicas (`PUBLISH job:{id}`, see [SSE](#sse)), moved here from M4: it only matters once the API runs more than one replica.
 6. **Product surface + numbers:** minimal React UI, YouTube (one search per module, cached in Postgres), PDF export, k6 run against the fake provider, README with architecture diagram and measured results.
    - **Part A (done, 2026-11-30, branch `m6-ui`), built before M5:** `web/` (React 19, Vite 8, TypeScript): Auth0 sign-in with the Google connection, and for the local compose stack a dev-server-only sign-in that mints tokens with the e2e `jwt.sh` (the key never reaches the browser); prompt form (one `Idempotency-Key` per topic; `409` links to the running course, `429` counts down `Retry-After`); course list; course page with live progress over SSE; lesson viewer (every block type, highlighted code, answerable MCQs); an engineering panel (job state, stream reconnects and snapshots, provider/model per lesson, failed calls, repairs, failovers, model switches, redeliveries). API: `GET /courses` and `GET /jobs/{id}/calls`. The dev server proxies `/api`, so the API needs no CORS. CI job `web`; the compose e2e covers both new endpoints. Not yet: regenerate and cancel in the UI (no endpoints), YouTube, PDF, k6, README numbers.
+   - **Part B (done, 2026-12-01, branch `m6-polish`):** YouTube in the API (V8 `video_cache`; one search per distinct normalised module query, after the outline commits, on a background virtual thread; key in a header, server-side only; on `quotaExceeded` nothing is cached and searches stop until midnight Pacific; modules always carry a `videoSearchUrl` fallback); `GET /lessons/{id}/pdf` (OpenPDF with embedded Liberation fonts, `409` without content); the web client shows module videos and downloads PDFs; k6 load test (`loadtest/`, compose override `docker-compose.loadtest.yml`, manual `loadtest.yml` workflow); README with architecture diagram and results; `docs/demo-script.md`; four ADRs in `docs/adr/`. The compose e2e checks the PDF and the video fallback. Not done: M5 (so no off-box load test), regenerate and cancel.
 
 ## Stretch
 
@@ -544,6 +545,7 @@ Cut from the top:
 - **Fail open means unpaced while Redis is down.** Both limiters let calls through when Redis is unavailable: the per-user bucket stops limiting request bursts (the Postgres daily quota still bounds generations), and the worker's RPM limiter stops pacing, so a real provider sees 429s until Redis returns (the retry loop and the breaker absorb them).
 - **Cost estimates are fixed at write time.** `llm_calls.est_cost_usd` uses the price table when the call is recorded; changing a price does not reprice history, and a call recorded with no matching price stays unpriced. Gemini calls are priced by the concrete `modelVersion` they report; Google's pricing page does not say which model `gemini-flash-lite-latest` points to.
 - **Calls refused locally are recorded.** A call the limiter (or Groq rotation) refused without sending is in usage, and so in `llm_calls`, as `RATE_LIMITED` with latency 0 and no tokens. It costs nothing, but counts in the report's call totals by outcome.
+- **A video lookup that finishes after the Kafka offset commit is lost on restart, with no redelivery.** The API handles `course.outlined`, commits its transaction and the offset, and only then starts the YouTube lookups on a background thread. If the API stops before they finish, nothing in the event flow retries them: Kafka has already moved past the record, and a redelivered outline is IGNORED. The only recovery is the catch-up on read: opening the course, or a later course with the same queries, starts the lookup again. A course nobody opens keeps its search links until someone does. Videos are optional (a module always has its search link), so this never fails a lesson. **If it needs fixing:** write a pending-lookup row (or an outbox row for an internal `module.videos.requested`) in the outline transaction and have a scheduled job work through it.
 - **The quota day is UTC; Gemini's is Pacific.** The per-user daily quota resets at midnight UTC, Gemini's daily quota (assumed) at midnight Pacific.
 
 ## Review Status
@@ -551,6 +553,26 @@ Cut from the top:
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-12-01: Milestone 6 part B (YouTube, PDF, k6, README); what the plan got wrong**
+
+| Change | Why |
+|---|---|
+| **A lost video lookup is caught up on read** | The plan put the lookup "when the API handles `course.outlined`", outside the transaction, but said nothing about losing it. It runs in the background after the offset is committed, so a restart mid-lookup loses it with no redelivery. A redelivered outline is IGNORED (the job already moved on), so nothing in the event flow would retry. Reading a course with uncached modules starts the lookup again, and a duplicate outline triggers one too. Both are cache-first, so they cost quota only for modules still missing. Found by the reviewer subagent; the first version only handled the duplicate. |
+| **Quota exhaustion stops all searches until midnight Pacific, and caches nothing** | "On `quotaExceeded`, render a search link" covers the UI, not the server: without a block, every module of every later course spends a failed call (and log line) on a quota that is gone for the day. Caching an empty result instead would hide the module's videos for the whole cache TTL after the quota resets. The block is per replica and in memory: each replica, and each restart, spends one failed call. Other errors back off 10 minutes per query, so read-time catch-up cannot hammer a failing query. |
+| **`video_cache` needed a normalisation and a TTL** | `query_norm` was never defined. It is now NFKC, lowercase and collapsed whitespace, so "Kafka  Basics" and "kafka basics" share a row. Results are refreshed after 30 days (`cache-ttl`). |
+| **The YouTube key goes in a header, not `?key=`** | Google's documented form puts the key in the URL, which ends up in exception messages and any logged URL. `x-goog-api-key` keeps it out of both. |
+| **The PDF needs fonts the plan did not choose** | The PDF's built-in fonts are WinAnsi only, so `→`, Greek or Cyrillic in model output would come out as `?`. The embedded Liberation fonts cover Latin, Greek and Cyrillic but not Devanagari, CJK or emoji, so the Hinglish stretch goal would need another font. A `409` for a lesson without content was also unplanned. Its first version set a `status` property that overwrote the problem's own `status` (now `lessonStatus`). |
+| **The per-user guards make a realistic load test measure the limiter** | 5 generations a day, a burst of 5 and one active generation per user are right for production, but a few hundred simulated users each sending many requests would mostly get fast `429`s. The load-test override raises the quota and bucket. `409` stays, counted as an expected answer. |
+| **"p95 off-box" cannot hold yet** | The plan says to run k6 off the VM under test, but M5 (the VM) is not built. The published numbers come from one laptop running both the stack and k6, and say so. |
+| **The dedupe hit rate, as specified, measures the workload** | With a fixed set of 50 topics, every topic is generated once and every later request joins, so the rate converges to 1 − 50/requests (95.9% at 1,225 requests: exactly that). The finding that does describe the system is that 6 wording variants per topic never made a second course (50 courses for 50 topics). Tokens saved are fake-provider tokens and mean nothing in money. |
+| **The fake provider cannot replay recorded latencies** | The plan's fake has "fixed, normal, or replay of recorded samples" latency, and every benchmark was to use real samples. Only fixed latency plus uniform jitter exists, and no real samples have been recorded (no real calls are logged yet). Compose also did not pass `FAKE_LATENCY_JITTER` or `FAKE_SEED` to the worker until now. |
+| **Cost per course is still an estimate from planning figures** | The plan wanted it from `llm_calls`, but every logged call so far is from the fake provider, whose token counts (~550 per call) are far below the ~4,000 planned. The README prices the planning figures and labels them as such. |
+| **The chaos number is a range, and the 200-course run was never done** | "316 lessons" is the best of six green CI runs (245–316): the fake outline's shape, and so the lesson count, varies per run. CI runs 16 courses with 5 kills. The plan's 200 courses with a kill every 30 s is still only documented, not run. |
+| **Drain time is set by partition skew** | After the load test, the last courses waited on one partition's backlog (records in a partition are processed in order), not on total throughput. Keying `lesson.requested` by lesson id spreads a course but cannot balance a burst. |
+| **ADRs were skipped until the end** | `docs/adr/` (six ADRs) was in the repo layout and on the "Never cut" list, but no milestone listed it, so none were written while building. Four short ones were written at the end of this milestone (outbox, lesson-id keying, provider failover, shared courses). Kafka KRaft, API-owned state and the fake provider are covered by this file and `CLAUDE.md`, not by ADRs. |
+| **Measurable outcomes still unmeasured** | Parallel vs sequential generation time, JSON validity per real provider, and failover share and latency are in the plan's outcomes but not in the README: the first needs a dedicated run, the other two need real-provider calls. |
+
 
 **2026-11-30: Milestone 6 part A (UI); what the plan got wrong**
 

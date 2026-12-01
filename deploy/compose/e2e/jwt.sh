@@ -3,7 +3,8 @@
 #
 #   jwt.sh keys            generate an RSA key and publish its JWKS under .keys/www
 #   jwt.sh token <sub> [permission...]
-#                          print an RS256 access token for <sub>, valid 10 minutes, with
+#                          print an RS256 access token for <sub>, valid 10 minutes (or
+#                          E2E_TOKEN_TTL seconds), with
 #                          the given Auth0 RBAC permissions (e.g. admin:reports) if any
 #
 # The compose e2e override serves .keys/www at http://jwks/ and points the API's
@@ -35,9 +36,9 @@ case "${1:-}" in
     perms=$(jq -cn '$ARGS.positional' --args "${@:3}")
     now=$(date +%s)
     header=$(jq -cn --arg kid "$KID" '{alg: "RS256", typ: "JWT", kid: $kid}' | b64url)
-    payload=$(jq -cn --arg sub "$sub" --arg iss "$ISSUER" --arg aud "$AUDIENCE" --argjson now "$now" \
+    payload=$(jq -cn --arg sub "$sub" --arg iss "$ISSUER" --arg aud "$AUDIENCE" --argjson now "$now" --argjson ttl "${E2E_TOKEN_TTL:-600}" \
       --argjson perms "$perms" \
-      '{sub: $sub, iss: $iss, aud: $aud, iat: $now, exp: ($now + 600)}
+      '{sub: $sub, iss: $iss, aud: $aud, iat: $now, exp: ($now + $ttl)}
        + (if ($perms | length) > 0 then {permissions: $perms} else {} end)' | b64url)
     sig=$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -sign "$DIR/key.pem" -binary | b64url)
     printf '%s.%s.%s\n' "$header" "$payload" "$sig"

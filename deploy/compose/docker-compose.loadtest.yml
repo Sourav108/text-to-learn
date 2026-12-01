@@ -1,0 +1,16 @@
+# Load-test override (loadtest/run.sh), on top of the base file and the e2e override:
+#
+#   docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.e2e.yml \
+#     -f deploy/compose/docker-compose.loadtest.yml --profile apps up -d --build --wait
+#
+# The run simulates a pool of users, each making far more requests than a person would. The
+# per-user daily quota (5) and token bucket (burst 5) would turn most of them into fast 429s and
+# measure the limiter, not the API, so both are raised here. The one-active-generation rule (409)
+# stays: it is not configurable, and the script counts 409 as an expected answer.
+
+services:
+  api:
+    environment:
+      TTL_DAILY_GENERATIONS: "100000"
+      TTL_RATE_LIMIT_CAPACITY: "100000"
+      TTL_RATE_LIMIT_REFILL_EVERY: PT0.001S

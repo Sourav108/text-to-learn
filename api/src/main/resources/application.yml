@@ -113,6 +113,14 @@ ttl:
       - { provider: groq, model-prefix: qwen/qwen3.8-27b, input-per-mtok: 0.80, output-per-mtok: 4.00 }
       # Not a real price: lets tests and the fake-provider e2e produce figures.
       - { provider: fake, model-prefix: fake-, input-per-mtok: 0.10, output-per-mtok: 0.40 }
+  youtube:
+    # Server-side only: never logged, never sent to the browser. Blank (the default) turns lookups
+    # off; modules then show a YouTube search link. Free quota: 10,000 units/day, search = 100.
+    api-key: ${YOUTUBE_API_KEY:}
+    base-url: ${YOUTUBE_BASE_URL:https://www.googleapis.com/youtube/v3}
+    max-results: 3
+    timeout: PT5S
+    cache-ttl: P30D
   sse:
     keep-alive: PT15S   # ': ping' after this much idle time (Cloudflare's idle timeout is longer)
     timeout: PT30M      # longest a stream stays open; the client reconnects and gets a snapshot
