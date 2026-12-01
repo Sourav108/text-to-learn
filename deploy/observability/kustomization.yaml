@@ -1,0 +1,23 @@
+# Prometheus and Grafana for the k8s stack, scraping the metrics the API and worker already export.
+# No tracing backend (Tempo) and no OTel Collector yet. Included by deploy/k8s/base; it lives here so
+# the config, rules and dashboard JSON are plain files next to their manifests (kustomize only
+# loads files under a kustomization's own directory).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - prometheus-k8s.yaml
+  - grafana-k8s.yaml
+configMapGenerator:
+  - name: prometheus-config
+    files:
+      - prometheus.yml
+      - rules.yml
+  - name: grafana-datasources
+    files:
+      - prometheus.yaml=grafana-datasources.yaml
+  - name: grafana-dashboard-provider
+    files:
+      - text-to-learn.yaml=grafana-dashboard-provider.yaml
+  - name: grafana-dashboards
+    files:
+      - grafana-dashboard.json

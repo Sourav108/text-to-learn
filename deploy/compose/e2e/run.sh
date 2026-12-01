@@ -13,6 +13,10 @@
 # FAKE_LATENCY (CI: 500ms) controls how long each lesson takes, so the stream sees lessons
 # finish one by one. Needs curl, jq, node (with `npm ci` done in contracts/) and the keys
 # from `jwt.sh keys`.
+#
+# E2E_TARGET=k8s runs the same test against the k8s stack (deploy/k8s/local/up.sh), through the
+# ingress: API_URL=http://localhost:8088/api. Postgres, worker logs and metrics, and the API's
+# management port (not routed by the ingress) are then reached through kubectl.
 set -euo pipefail
 
 E2E="$(cd "$(dirname "$0")" && pwd)"
@@ -22,9 +26,28 @@ COMPOSE=(docker compose -f "$ROOT/deploy/compose/docker-compose.yml" -f "$ROOT/d
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
 
+TARGET="${E2E_TARGET:-compose}"
+NS="${E2E_NAMESPACE:-ttl}"
+
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo "--- $*"; }
-psql() { "${COMPOSE[@]}" exec -T postgres psql -U texttolearn -d texttolearn -tA -c "$1"; }
+if [[ "$TARGET" == k8s ]]; then
+  psql() { kubectl -n "$NS" exec -i statefulset/postgres -- psql -U texttolearn -d texttolearn -tA -c "$1"; }
+  worker_logs() { kubectl -n "$NS" logs -l app.kubernetes.io/name=worker -c worker --tail=-1 --max-log-requests=10; }
+  # Every replica's /metrics, through the API server's pod proxy.
+  worker_metrics() {
+    local pod
+    for pod in $(kubectl -n "$NS" get pods -l app.kubernetes.io/name=worker -o name); do
+      kubectl get --raw "/api/v1/namespaces/$NS/pods/${pod#pod/}:8081/proxy/metrics"
+    done
+  }
+  api_management() { kubectl get --raw "/api/v1/namespaces/$NS/services/api:management/proxy$1"; }
+else
+  psql() { "${COMPOSE[@]}" exec -T postgres psql -U texttolearn -d texttolearn -tA -c "$1"; }
+  worker_logs() { "${COMPOSE[@]}" logs --no-log-prefix worker; }
+  worker_metrics() { curl -fsS http://localhost:8081/metrics; }
+  api_management() { curl -fsS "$API$1"; }
+fi
 
 # call METHOD PATH TOKEN [BODY] [IDEMPOTENCY_KEY] -> body in $OUT/body, status echoed
 call() {
@@ -147,7 +170,7 @@ outbox=$(psql "SELECT count(*) || ':' || count(published_at) FROM outbox
 [[ "$outbox" == "$total:$total" ]] || fail "lesson.requested rows (all:published) = $outbox, want $total:$total"
 
 step "the real worker generated the outline and every lesson"
-logs=$("${COMPOSE[@]}" logs --no-log-prefix worker)
+logs=$(worker_logs)
 grep '"outline generated"' <<<"$logs" | grep -qF "\"jobId\":\"$job_id\"" \
   || fail "no worker 'outline generated' log for job $job_id"
 generated=$(grep '"lesson generated"' <<<"$logs" | grep -cF "\"jobId\":\"$job_id\"" || true)
@@ -157,7 +180,7 @@ if [[ "${FAKE_FAILURE_RATE:-0}" != 0 || "${FAKE_INVALID_JSON_RATE:-0}" != 0 ]]; 
   step "fault injection (failure ${FAKE_FAILURE_RATE:-0}, invalid JSON ${FAKE_INVALID_JSON_RATE:-0}): retried and repaired, still COMPLETED"
   # No retry and no repair at all would need a clean first try (0.8 x 0.7 = 0.56) for every one
   # of the course's ~16 tasks: about 1 in 10^4.
-  metrics=$(curl -fsS http://localhost:8081/metrics)
+  metrics=$(worker_metrics)
   grep -E '^ttl_worker_(retries|repairs)_total' <<<"$metrics" || true
   grep -qE '^ttl_worker_(retries|repairs)_total' <<<"$metrics" \
     || fail "faults were injected but the worker reports no retries or repairs"
@@ -253,11 +276,11 @@ jq -e --arg c "$course_id" --argjson tokens "$job_tokens" '
 jq -c '{calls: .calls.calls, estimatedCostUsd: .calls.estimatedCostUsd, dedupe}' "$OUT/body"
 
 step "API health: Redis is a reported dependency, not a readiness gate"
-curl -fsS "$API/actuator/health/dependencies" >/dev/null || fail "dependencies (db, redis) not UP"
+api_management /actuator/health/dependencies >/dev/null || fail "dependencies (db, redis) not UP"
 
 if [[ "${FAKE_RPM:-0}" != 0 ]]; then
   step "worker rate limiter (FAKE_RPM=$FAKE_RPM): calls were paced through Redis"
-  metrics=$(curl -fsS http://localhost:8081/metrics)
+  metrics=$(worker_metrics)
   grep -E '^ttl_worker_rate_limit_' <<<"$metrics" || true
   grep -qE '^ttl_worker_rate_limit_waits_total' <<<"$metrics" || fail "no call waited for a rate limiter slot"
   ! grep -qE '^ttl_worker_rate_limit_fail_open_total' <<<"$metrics" || fail "the rate limiter failed open"

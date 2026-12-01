@@ -15,10 +15,12 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtGra
 import org.springframework.security.web.SecurityFilterChain;
 
 /**
- * Stateless bearer-token API. Only health probes are public. Admin endpoints need an Auth0 RBAC
- * permission in the token's {@code permissions} claim (with "Add Permissions in the Access Token"
- * turned on for the API): {@code admin:dlq} for {@code /admin/dlq/**}, {@code admin:reports} for
- * {@code /admin/cost-report}. Any other {@code /admin} path is denied.
+ * Stateless bearer-token API. Only health probes are public, and {@code /actuator/prometheus} on
+ * the separate management port (k8s; see {@link ManagementPort}), never on the public one. Admin
+ * endpoints need an Auth0 RBAC permission in the token's {@code permissions} claim (with "Add
+ * Permissions in the Access Token" turned on for the API): {@code admin:dlq} for {@code
+ * /admin/dlq/**}, {@code admin:reports} for {@code /admin/cost-report}. Any other {@code /admin}
+ * path is denied.
  */
 @Configuration
 public class SecurityConfig {
@@ -30,10 +32,16 @@ public class SecurityConfig {
   public static final String ADMIN_REPORTS = "admin:reports";
 
   @Bean
-  SecurityFilterChain api(HttpSecurity http) throws Exception {
+  SecurityFilterChain api(HttpSecurity http, ManagementPort management) throws Exception {
     http.authorizeHttpRequests(auth ->
             auth.requestMatchers("/actuator/health", "/actuator/health/**")
                 .permitAll()
+                .requestMatchers(request ->
+                    management.isManagementRequest(request)
+                        && "/actuator/prometheus".equals(request.getRequestURI()))
+                .permitAll()
+                .requestMatchers("/actuator/prometheus")
+                .denyAll()
                 .requestMatchers("/admin/dlq/**")
                 .hasAuthority(ADMIN_DLQ)
                 .requestMatchers("/admin/cost-report")

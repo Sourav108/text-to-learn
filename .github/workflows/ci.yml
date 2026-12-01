@@ -166,3 +166,67 @@ jobs:
       - name: Tear down
         if: always()
         run: $COMPOSE down -v
+
+  terraform:
+    name: terraform (fmt + validate + A1-only guardrail)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: deploy/terraform
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.2
+      - run: terraform fmt -check -recursive -diff
+      # No credentials and no backend: validate only. Nothing is ever applied from CI.
+      - run: terraform -chdir=oci init -backend=false -input=false
+      - run: terraform -chdir=oci validate
+      - name: "Guardrail: every shape is VM.Standard.A1.Flex, no load balancer"
+        run: ./check-guardrails.sh oci
+      - name: The guardrail rejects a paid shape, a variable shape, a load balancer
+        run: ./test-check-guardrails.sh
+
+  k8s:
+    name: k8s (k3d + manifests + end-to-end through the ingress)
+    runs-on: ubuntu-24.04
+    needs: [api, worker, web]
+    env:
+      K3D_VERSION: v5.9.0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: contracts/package-lock.json
+      - name: Install contract validator
+        run: npm ci
+        working-directory: contracts
+      - name: Install k3d
+        run: curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG="$K3D_VERSION" bash
+      - name: Both overlays build
+        run: |
+          kubectl kustomize deploy/k8s/overlays/local > /dev/null
+          kubectl kustomize deploy/k8s/overlays/oci > /dev/null
+      - name: "Every container: memory request = limit, no CPU limit"
+        run: |
+          kubectl kustomize deploy/k8s/overlays/oci | yq -e '
+            [select(.kind == "Deployment" or .kind == "StatefulSet" or .kind == "Job")
+             | .spec.template.spec | (.containers + (.initContainers // []))[]
+             | select(.resources.requests.memory == null
+                      or .resources.requests.memory != .resources.limits.memory
+                      or .resources.limits.cpu != null)
+             | .name] | length == 0'
+      - name: Cluster, images, deploy (kafka-init, probes, rollouts)
+        run: deploy/k8s/local/up.sh
+      - name: "End to end through the ingress: course over SSE, web app, fan-out across API replicas, Prometheus"
+        run: deploy/k8s/e2e.sh
+      - name: State on failure
+        if: failure()
+        run: |
+          kubectl -n ttl get pods,jobs,ingress -o wide || true
+          kubectl -n ttl describe pods | tail -200 || true
+          for app in api worker kafka kafka-init; do
+            echo "=== $app"; kubectl -n ttl logs -l app.kubernetes.io/name=$app --tail=200 --all-containers --prefix || true
+          done

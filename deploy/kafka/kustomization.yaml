@@ -1,0 +1,12 @@
+# The topic declaration and its scripts as a ConfigMap, for the k8s kafka-init Job (create-topics.sh)
+# and the apps' wait-for-topics init containers. Lives here, next to topics.txt, because kustomize
+# only loads files under a kustomization's own directory: deploy/k8s/base includes this directory,
+# so topics.txt stays the single declaration (no copy).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+configMapGenerator:
+  - name: kafka-topics
+    files:
+      - topics.txt
+      - create-topics.sh
+      - wait-for-topics.sh

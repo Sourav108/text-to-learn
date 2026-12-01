@@ -26,4 +26,11 @@ public sealed interface JobEvent {
       int doneLessons,
       int failedLessons)
       implements JobEvent {}
+
+  /**
+   * Re-read the job and send a fresh snapshot if anything changed since the stream last sent one.
+   * Local only, never fanned out: sent to every stream on this replica when the Redis subscription
+   * is (re-)established, since events published by other replicas while it was down are lost.
+   */
+  record Resync(UUID jobId) implements JobEvent {}
 }

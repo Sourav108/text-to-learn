@@ -1,0 +1,32 @@
+# Creates the topics in deploy/kafka/topics.txt (create-topics.sh, the same script as compose's
+# kafka-init). Idempotent. A Job's template cannot change, so deploy.sh deletes it before every
+# apply: it runs again on each deploy. Retries (backoffLimit) cover Kafka still starting.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-init
+  labels: {app.kubernetes.io/name: kafka-init}
+spec:
+  backoffLimit: 20
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: kafka-init}
+    spec:
+      enableServiceLinks: false
+      restartPolicy: OnFailure
+      containers:
+        - name: create-topics
+          image: apache/kafka:4.3.2
+          command: ["/bin/bash", "/kafka-setup/create-topics.sh", "/kafka-setup/topics.txt"]
+          env:
+            - {name: BOOTSTRAP_SERVER, value: "kafka:9092"}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xmx256m"}
+          resources:
+            requests: {memory: 384Mi, cpu: 100m}
+            limits: {memory: 384Mi}
+          volumeMounts:
+            - {name: kafka-setup, mountPath: /kafka-setup}
+      volumes:
+        - name: kafka-setup
+          configMap: {name: kafka-topics}

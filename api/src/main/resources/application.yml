@@ -125,12 +125,20 @@ ttl:
     keep-alive: PT15S   # ': ping' after this much idle time (Cloudflare's idle timeout is longer)
     timeout: PT30M      # longest a stream stays open; the client reconnects and gets a snapshot
     reconnect: PT3S     # 'retry:' sent to clients
+    # An idle stream re-reads its job this often and sends a snapshot if anything changed: bounds
+    # how late a client learns of an event lost between replicas (Redis down).
+    resync: PT60S
+    # Fan job events out to every API replica over Redis pub/sub (PUBLISH job:{id}). Off only
+    # matters for a single replica without Redis.
+    redis-fanout: ${TTL_SSE_REDIS_FANOUT:true}
 
 management:
   endpoints:
     web:
       exposure:
-        include: health
+        # prometheus: scraped by Prometheus in k8s, where MANAGEMENT_SERVER_PORT puts actuator on a
+        # port of its own that the ingress never routes to.
+        include: health,prometheus
   endpoint:
     health:
       probes:

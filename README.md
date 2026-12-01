@@ -58,12 +58,15 @@ Every number below comes from the **fake LLM provider**. Free-tier Gemini and Gr
 | `worker/` | Go 1.27 service: Kafka consumer group (franz-go) with fake and Gemini providers, retries and repair; serves `/healthz`, `/readyz` and `/metrics`. |
 | `contracts/` | JSON Schemas for LLM output and Kafka events, with fixtures. See [`contracts/README.md`](contracts/README.md). |
 | `deploy/compose/` | Local stack: Postgres 16, Kafka 4.3 (KRaft, single broker) with the one-shot `kafka-init`, Redis 7. |
-| `deploy/kafka/` | `topics.txt` (the single topic declaration), `create-topics.sh` and its test. |
+| `deploy/kafka/` | `topics.txt` (the single topic declaration), `create-topics.sh` and its test, `wait-for-topics.sh` (k8s init containers). |
+| `deploy/k8s/` | Kustomize: `base/` (the whole stack), `overlays/local` (k3d) and `overlays/oci` (the VM), `deploy.sh`, `local/up.sh`, `e2e.sh`. See [Kubernetes](#kubernetes-k3d). |
+| `deploy/observability/` | Prometheus config and alert rules, the Grafana dashboard, and their k8s manifests. |
+| `deploy/terraform/` | `oci/`: the Always Free VM (A1 shape only), network, block volume, budget alert, backup bucket. `check-guardrails.sh`: the CI check that rejects any other shape. Written, never applied from CI. |
 | `web/` | React + Vite + TypeScript client: sign-in, prompt form, course list, live progress over SSE, lesson viewer, engineering panel. See [`web/README.md`](web/README.md). |
 | `chaos/` | Kill-worker and provider-outage tests against the compose stack (CI job `chaos`). See [`chaos/README.md`](chaos/README.md). |
 | `loadtest/` | k6 load test (`loadtest/k6/courses.js`) and its runner `loadtest/run.sh`; manual workflow `loadtest.yml`. See [Load test](#load-test-k6). |
 | `docs/` | [`adr/`](docs/adr/README.md): architecture decision records (outbox, lesson-id keying, provider failover, shared courses). [`demo-script.md`](docs/demo-script.md): how to record a course generating end to end. |
-| `.github/workflows/` | `ci.yml`: every PR (lint, tests, contracts, web, compose e2e, chaos). `loadtest.yml`: manual k6 run. |
+| `.github/workflows/` | `ci.yml`: every PR (lint, tests, contracts, web, compose e2e, chaos, terraform, k8s). `deploy.yml`: multi-arch images, pushed to GHCR on merges to `main`. `loadtest.yml`: manual k6 run. |
 
 ## Prerequisites
 
@@ -276,6 +279,28 @@ loadtest/run.sh                      # VUS=30 HOLD=2m USERS=200 ZIPF_S=1.0 by de
 
 The numbers in [Results](#results) come from one laptop run with the stack on the same machine. On a shared CI runner expect them to be higher and noisier. PLAN.md asks for the load generator off the box under test, which only matters once there is a deployed box (M5).
 
+### Kubernetes (k3d)
+
+The same manifests as the VM, on a local k3d cluster: Postgres, Kafka (KRaft), Redis, the `kafka-init` Job, two API replicas, two workers, the web app, Traefik ingress, Prometheus and Grafana. Needs `k3d`, `kubectl`, `jq`, `openssl`, `perl`, Node (`npm ci` in `contracts/`) and about 7 GB of Docker memory; stop the compose stack first.
+
+```sh
+deploy/k8s/local/up.sh     # cluster, build + import images, deploy, wait for every rollout
+deploy/k8s/e2e.sh          # the compose e2e through the ingress, plus the deployment's own checks
+open http://localhost:8088/                                   # web app; /api/... goes to the API
+kubectl -n ttl port-forward svc/grafana 3000                  # Grafana (admin / admin locally)
+kubectl -n ttl port-forward svc/prometheus 9090
+deploy/k8s/local/down.sh   # delete the cluster
+```
+
+- **One origin.** The ingress sends `/api/...` to the API (prefix stripped, as the Vite proxy does) and everything else to the web app, so the browser never makes a cross-origin call and the API has no CORS.
+- **Probes** as in PLAN.md: API startup (60 s), liveness (`livenessState`) and readiness (`readinessState` + `db`, not Redis); worker `/healthz` and `/readyz`. The API serves actuator on a separate management port (8081) that the ingress never routes to, so `/actuator/prometheus` is reachable only inside the cluster.
+- **Topics first.** The `kafka-init` Job runs `create-topics.sh` from a ConfigMap built from `deploy/kafka/topics.txt`; the API and worker wait for every declared topic in an init container. `deploy.sh` deletes the Job before each apply so it runs again on every deploy.
+- **SSE across replicas.** The replica that commits a change publishes `job:{id}` on Redis; every replica forwards other replicas' events to its own streams. `e2e.sh` fails unless a replica received events from the other one.
+- **Memory.** Every container's memory request equals its limit and none has a CPU limit (CI checks this).
+- The local overlay uses the e2e token issuer instead of Auth0, so the web app's sign-in is not configured there: the page says so, and the API is driven by `e2e.sh` or curl with `jwt.sh` tokens (`TOKEN=$(deploy/compose/e2e/jwt.sh token "e2e|me")`, then `curl -H "Authorization: Bearer $TOKEN" localhost:8088/api/courses`).
+
+The OCI overlay (`deploy/k8s/overlays/oci`) and the Terraform in `deploy/terraform/oci` are written but not applied: the VM, the Cloudflare Tunnel and the deploy job are Milestone 5 part B.
+
 ### Stop
 
 ```sh
@@ -306,6 +331,10 @@ docker run --rm -v "$PWD":/src -w /src/worker golangci/golangci-lint:v2.15.0 gol
 - **web:** eslint, `tsc`, vitest and a production build.
 - **compose:** brings up the full stack (with the e2e issuer) and fails unless every container reports healthy and `kafka-init` succeeded. It then checks `create-topics.sh` against the broker and runs the end-to-end test above.
 - **chaos:** the same stack with a second worker; runs `chaos/kill-worker.sh` (SIGKILL workers mid-generation, zero lost jobs) and `chaos/provider-outage.sh` (primary fails every call, the secondary carries the course).
+- **terraform:** `terraform fmt -check` and `validate` (no credentials, nothing applied), then `check-guardrails.sh`, which fails on any instance shape other than the literal `VM.Standard.A1.Flex` or any load balancer, and its own test proving it does.
+- **k8s:** builds both overlays, checks every container's memory request equals its limit with no CPU limit, brings the stack up on k3d with `deploy/k8s/local/up.sh` and runs `deploy/k8s/e2e.sh` through the ingress.
+
+`.github/workflows/deploy.yml` builds the api, worker and web images for amd64 and arm64 on native runners, on every PR. On a push to `main` it pushes them to GHCR by digest and merges each into one multi-arch manifest tagged `main` and `sha-<commit>`. GHCR makes a new package private: set each package's visibility to public once, so the VM can pull without credentials.
 
 `.github/workflows/loadtest.yml` is manual only (`workflow_dispatch`): the k6 run above.
 

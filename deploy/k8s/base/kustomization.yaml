@@ -1,0 +1,23 @@
+# The whole stack in namespace `ttl`: Postgres, Kafka (KRaft), Redis, the kafka-init Job, API,
+# worker, web, the ingress, Prometheus and Grafana. Every container sets a memory request equal to
+# its limit and no CPU limit (PLAN.md, Resource Budget).
+#
+# Not deployable alone: an overlay supplies image tags, the `api-config` and `worker-config`
+# ConfigMaps and the `postgres`, `grafana` (and optional `api-secrets`, `worker-secrets`) Secrets.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ttl
+resources:
+  - namespace.yaml
+  - ../../kafka           # ConfigMap kafka-topics, from deploy/kafka/topics.txt
+  - postgres.yaml
+  - kafka.yaml
+  - redis.yaml
+  - kafka-init.yaml
+  - api.yaml
+  - worker.yaml
+  - web.yaml
+  - ingress.yaml
+  - ../../observability   # Prometheus + Grafana
+labels:
+  - pairs: {app.kubernetes.io/part-of: text-to-learn}

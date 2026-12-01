@@ -1,0 +1,9 @@
+# Copy to terraform.tfvars (git-ignored) and fill in. Never commit real values.
+tenancy_ocid       = "ocid1.tenancy.oc1..aaaa"
+compartment_ocid   = "ocid1.tenancy.oc1..aaaa"
+region             = "ap-mumbai-1"
+ssh_public_key     = "ssh-ed25519 AAAA... you@laptop"
+budget_alert_email = "you@example.com"
+# ocpus         = 2     # verify the Always Free A1 allowance in the console first
+# memory_in_gbs = 12
+# cloudflare_tunnel_token = "..."   # or set TF_VAR_cloudflare_tunnel_token

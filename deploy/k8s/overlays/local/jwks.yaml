@@ -1,0 +1,42 @@
+# The e2e token issuer: serves .well-known/jwks.json from the `jwks` ConfigMap, which up.sh creates
+# from deploy/compose/e2e/.keys (a throwaway key made per checkout, never committed). Tokens are
+# minted by deploy/compose/e2e/jwt.sh with iss http://jwks/.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jwks
+spec:
+  selector: {app.kubernetes.io/name: jwks}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jwks
+  labels: {app.kubernetes.io/name: jwks}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: jwks}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: jwks}
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.29-alpine
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet: {path: /.well-known/jwks.json, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {memory: 32Mi, cpu: 10m}
+            limits: {memory: 32Mi}
+          volumeMounts:
+            - {name: jwks, mountPath: /usr/share/nginx/html/.well-known}
+      volumes:
+        - name: jwks
+          configMap: {name: jwks}

@@ -1,0 +1,39 @@
+#cloud-config
+# Rebuilds the VM to a running k3s in a few minutes: mount the data volume, install k3s (pinned),
+# optionally cloudflared. The app itself is deployed by CI (deploy/k8s/deploy.sh overlays/oci).
+package_update: true
+packages: [curl, jq]
+
+write_files:
+  # k3s: Traefik stays (the ingress), servicelb stays (hostPorts on this node, not a cloud load
+  # balancer). No cloud-controller-manager is installed, so a LoadBalancer Service can never create
+  # a paid OCI load balancer. Reservations keep the OS and k3s alive under memory pressure.
+  - path: /etc/rancher/k3s/config.yaml
+    content: |
+      write-kubeconfig-mode: "0600"
+      default-local-storage-path: /mnt/data/local-path
+      disable-cloud-controller: true
+      kubelet-arg:
+        - "kube-reserved=cpu=200m,memory=768Mi"
+        - "system-reserved=cpu=100m,memory=768Mi"
+        - "eviction-hard=memory.available<300Mi"
+
+runcmd:
+  # The block volume appears a little after boot; format it once, mount it by UUID.
+  - |
+    for i in $(seq 1 60); do [ -e /dev/oracleoci/oraclevdb ] && break; sleep 5; done
+    blkid /dev/oracleoci/oraclevdb || mkfs.ext4 -L ttl-data /dev/oracleoci/oraclevdb
+    mkdir -p /mnt/data
+    grep -q ttl-data /etc/fstab || echo "LABEL=ttl-data /mnt/data ext4 defaults,nofail,_netdev 0 2" >> /etc/fstab
+    mount -a
+    mkdir -p /mnt/data/local-path
+  # Ubuntu on OCI ships iptables rules that reject forwarded traffic; k3s needs it.
+  - iptables -D FORWARD -j REJECT --reject-with icmp-host-prohibited || true
+  - netfilter-persistent save || true
+  - curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="${k3s_version}" sh -s - server
+%{ if cloudflare_tunnel_token != "" ~}
+  - |
+    curl -fsSL -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64.deb
+    dpkg -i /tmp/cloudflared.deb
+    cloudflared service install "${cloudflare_tunnel_token}"
+%{ endif ~}

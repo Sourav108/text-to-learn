@@ -204,7 +204,7 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
   - Event ids are sent but are per-connection counters: `Last-Event-ID` is ignored because the snapshot replaces replay.
   - Each stream runs on its own virtual thread, which also sends the keep-alive. On shutdown, open streams get a **`server.shutdown`** event and are closed **before** the web server's graceful shutdown, so 30-minute streams never hold it up. Only `job.finished` means the job is over; after any other close the client reconnects and gets a snapshot.
 - **15-second keep-alive:** a `: ping` comment every 15s keeps the stream alive through Cloudflare's idle timeout. The server also sends `retry: 3000`, `X-Accel-Buffering: no` and `Cache-Control: no-cache`, sets an explicit `SseEmitter` timeout of 30 minutes, and turns on virtual threads.
-- **Fan-out:** in Milestone 2 the API runs as one replica and fans events out to its connected clients in process. **From Milestone 5** (with several replicas; the API has had a Redis client since M4), multiple replicas work like this: the replica that consumes a Kafka result writes to Postgres, then runs `PUBLISH job:{id}` on Redis. Every replica subscribes and forwards to its own connected clients.
+- **Fan-out:** in Milestone 2 the API runs as one replica and fans events out to its connected clients in process. **From Milestone 5** (M5 part A; k8s runs two replicas): the replica that commits a change delivers the event to its own streams, then runs `PUBLISH job:{id}` on Redis from a thread of its own (never the Kafka listener's). Every replica holds one pattern subscription to `job:*`, ignores its own messages (by a per-process origin id) and forwards the rest to its own streams, in the order each replica published them. Events from two replicas can still interleave, so a stream never lets a lesson delta lower the counters it has sent. Pub/sub is fire-and-forget and Redis is optional, so a message can be lost (Redis down, a replica resubscribing). Two things bound the damage: when the subscription is (re-)established every local stream re-reads its job, and an idle stream re-reads it every `ttl.sse.resync` (60s); either sends a fresh `snapshot` only if something changed. A lost event therefore delays a client by about 75 s at most (one resync period plus one keep-alive) but never leaves it stuck. The API starts and serves with Redis down; it keeps retrying the first subscription in the background. Metrics: `ttl.sse.fanout.published`, `.received`, `.dropped`.
 
 ### Health probes
 - **API:**
@@ -216,6 +216,7 @@ SUCCEEDED ─(regenerate)─▶ QUEUED   (old content kept in lesson_revisions)
   - `/readyz`: readiness. Returns 200 only once the Kafka client is connected and has joined its consumer group, and the contracts are loaded and compiled.
   - From Milestone 2 workers serve no traffic (only the two probes; M1's `POST /v1/generate` was removed with the sync path), so `/readyz` is what rolling updates wait on, and it shows stuck workers in dashboards. The API no longer depends on the worker in compose.
 - k8s also uses a `startupProbe` on the API (60s budget, per the resource budget) so slow JVM starts on 2 OCPU are not killed by liveness.
+- In k8s the API's actuator runs on a **separate management port** (8081, `MANAGEMENT_SERVER_PORT`): the probes and `/actuator/prometheus` are there, and the ingress only routes to 8080. `/actuator/prometheus` is open without a token only on that port; on the public port it is denied to everyone.
 
 ### Abuse and quota guards
 - At most **5 new generations per user per UTC day** (`TTL_DAILY_GENERATIONS`; a new course or a retried FAILED one); joining an existing course never counts. Checked in Postgres (`course_requests`) inside the transaction that decides the request, under a per-user advisory lock. Past it: `429` with `Retry-After` until midnight UTC.
@@ -352,7 +353,7 @@ Kafka runs in KRaft mode with a single broker and RF=1. Events are JSON, with sc
 - `deploy/kafka/topics.txt` is the single declaration: one line per topic with name, partitions, `retention.ms` and `cleanup.policy`.
 - `deploy/kafka/create-topics.sh` reads it, runs `kafka-topics.sh --create --if-not-exists` for each topic, and raises the partition count on existing topics when the file asks for more. It never lowers partitions. It reports, but does not change, config drift, and it fails on any name containing `_`.
 - **Compose:** a one-shot `kafka-init` service runs the script after Kafka is healthy. `api` and `worker` depend on it with `condition: service_completed_successfully`.
-- **k3s:** the same script runs as a Kubernetes `Job` applied before the apps on every deploy. It is idempotent, so reruns are safe.
+- **k3s:** the same script runs as the `kafka-init` Job, from a ConfigMap generated from `topics.txt` by `deploy/kafka/kustomization.yaml`. A Job's template is immutable and a finished Job is not rerun by `kubectl apply`, so `deploy/k8s/deploy.sh` deletes it before every apply. The API and the worker wait for every declared topic in an init container (`wait-for-topics.sh`), the k8s equivalent of compose's `service_completed_successfully`.
 
 **Envelope:**
 ```json
@@ -391,15 +392,17 @@ text-to-learn/
 ├── deploy/
 │   ├── compose/               # local dev: postgres, kafka (KRaft), redis, otel; same versions as prod
 │   ├── kafka/                 # topics.txt (single topic declaration) + create-topics.sh
-│   ├── k8s/base + overlays/oci   # kustomize
-│   ├── terraform/oci/         # VCN, A1 instance, block volume, budget alert
-│   └── observability/         # prometheus rules, grafana dashboards JSON
+│   ├── k8s/base + overlays/{local,oci}   # kustomize; deploy.sh, local/up.sh (k3d), e2e.sh
+│   ├── terraform/oci/         # VCN, A1 instance, block volume, budget alert, backup bucket
+│   │                          #   + check-guardrails.sh (CI: A1 shape only, no load balancer)
+│   └── observability/         # prometheus config + rules, grafana dashboard JSON, their manifests
 ├── loadtest/k6/ + chaos/      # k6 scripts, kill-worker script
 ├── docs/adr/                  # 001-transactional-outbox, 002-lesson-id-keying,
 │                              # 003-provider-failover, 004-shared-courses
 └── .github/workflows/
-    ├── ci.yml                 # one workflow, jobs: api, worker, contracts, compose (+ web from M6)
-    ├── deploy.yml             # M5: build arm64 images, push to GHCR, deploy to k3s
+    ├── ci.yml                 # api, worker, contracts, web, compose, chaos, terraform, k8s (k3d)
+    ├── deploy.yml             # M5: amd64 + arm64 images on native runners, pushed to GHCR on main;
+    │                          #   the deploy-to-k3s job is M5 part B
     └── provider-smoke.yml     # manual: derived schemas accepted by real providers
 ```
 
@@ -452,6 +455,8 @@ Both Docker images build with the **repo root as context** (`docker build -f wor
    - **Done (2026-11-30, branch `m4-cost`):** per-user Redis token bucket (Lua, fails open) and Postgres daily generation quota on `POST /courses`, both `429` + `Retry-After`; worker per-provider, per-model RPM limiter in Redis (fails open), lifting the one-record-at-a-time rule; V7 `llm_calls` (every reported call, estimated cost from the configurable `ttl.cost.prices`) and `course_requests` (GENERATED / RETRIED / DEDUPLICATED); `GET /admin/cost-report` (`admin:reports`): calls, tokens, estimated cost per model, top courses and users, dedupe hit rate and savings; Redis in health (`dependencies` group), deliberately not in readiness. Also one active generation per user (`409` with the running `jobId`). Not done: Groq token-based limiting; SSE fan-out over Redis pub/sub moved to M5 (it only matters with several API replicas).
 5. **Deploy (before the UI):** Terraform + k3s + Cloudflare Tunnel + CI/CD (`deploy.yml`) + Prometheus/Grafana/OTel, the topic-provisioning `Job`, and liveness, readiness and startup probes as defined in [Health probes](#health-probes). This exposes arm64 and memory problems early, and observability exists before the numbers are needed.
    - **Also:** Redis pub/sub SSE fan-out across API replicas (`PUBLISH job:{id}`, see [SSE](#sse)), moved here from M4: it only matters once the API runs more than one replica.
+   - **Part A (done, 2026-12-01, branch `m5-deploy-a`), no cloud account needed:** multi-arch (amd64 + arm64) images for api, worker and web built on native runners in every PR and pushed to GHCR on merges to `main` (`deploy.yml`; web gets a `Dockerfile` and nginx config); Kustomize manifests for the whole stack (`deploy/k8s`: Postgres, Kafka KRaft, Redis, `kafka-init` Job, two API replicas, two workers, web, Traefik ingress with `/api` on the same origin, memory request = limit, no CPU limits) and the probes above; Prometheus (7-day retention, alert rules) and Grafana (provisioned dashboard) on the existing metrics, after giving the API a Prometheus endpoint; Redis SSE fan-out with resync; Terraform for the VM (`VM.Standard.A1.Flex` as a literal, budget alert, backup bucket) with the CI guardrail and its test, written and validated, never applied. Verified on a local k3d cluster: `deploy/k8s/local/up.sh` then `deploy/k8s/e2e.sh` (the compose e2e through the ingress, plus web app, actuator not public, fan-out across replicas, every replica scraped). CI jobs `terraform` and `k8s` (the same k3d run). Not done: Tempo and the OTel Collector (nothing emits traces yet), the VM itself.
+   - **Part B (needs the OCI account):** `terraform apply`, k3s on the VM, Cloudflare Tunnel, the `deploy` job (SSH through the tunnel, `deploy/k8s/deploy.sh overlays/oci`, GitHub Environment with approval), GHCR packages made public, the nightly `pg_dump` CronJob, the off-box k6 run.
 6. **Product surface + numbers:** minimal React UI, YouTube (one search per module, cached in Postgres), PDF export, k6 run against the fake provider, README with architecture diagram and measured results.
    - **Part A (done, 2026-11-30, branch `m6-ui`), built before M5:** `web/` (React 19, Vite 8, TypeScript): Auth0 sign-in with the Google connection, and for the local compose stack a dev-server-only sign-in that mints tokens with the e2e `jwt.sh` (the key never reaches the browser); prompt form (one `Idempotency-Key` per topic; `409` links to the running course, `429` counts down `Retry-After`); course list; course page with live progress over SSE; lesson viewer (every block type, highlighted code, answerable MCQs); an engineering panel (job state, stream reconnects and snapshots, provider/model per lesson, failed calls, repairs, failovers, model switches, redeliveries). API: `GET /courses` and `GET /jobs/{id}/calls`. The dev server proxies `/api`, so the API needs no CORS. CI job `web`; the compose e2e covers both new endpoints. Not yet: regenerate and cancel in the UI (no endpoints), YouTube, PDF, k6, README numbers.
    - **Part B (done, 2026-12-01, branch `m6-polish`):** YouTube in the API (V8 `video_cache`; one search per distinct normalised module query, after the outline commits, on a background virtual thread; key in a header, server-side only; on `quotaExceeded` nothing is cached and searches stop until midnight Pacific; modules always carry a `videoSearchUrl` fallback); `GET /lessons/{id}/pdf` (OpenPDF with embedded Liberation fonts, `409` without content); the web client shows module videos and downloads PDFs; k6 load test (`loadtest/`, compose override `docker-compose.loadtest.yml`, manual `loadtest.yml` workflow); README with architecture diagram and results; `docs/demo-script.md`; four ADRs in `docs/adr/`. The compose e2e checks the PDF and the video fallback. Not done: M5 (so no off-box load test), regenerate and cancel.
@@ -466,7 +471,7 @@ The whole project runs at ₹0 if every account stays on a free-only plan.
 
 | Part | Where | Free limit / risk / mitigation |
 |---|---|---|
-| React frontend | Vercel Hobby | No card. Non-commercial use only. API CORS allows only the Vercel domain. |
+| React frontend | The same k3s cluster (nginx pod behind the ingress) | Served on the same origin as `/api`, so the API has no CORS (M6 part A, CLAUDE.md). Replaces the original Vercel plan. |
 | Public HTTPS for API | Cloudflare Tunnel (free) | No domain purchase, no open ports. Cloudflare's idle timeout is covered by the 15s SSE keep-alive. |
 | API, Go workers, Kafka (KRaft, 1 broker), Postgres, Redis | OCI Always Free, one Ampere A1 VM running k3s | Plan assumes 2 OCPU / 12 GB RAM and 200 GB block storage (boot volume included). **Verify the current A1 allowance in the OCI console before sizing Terraform; the figure is not confirmed.** Charge risks: upgrading to Pay As You Go; Terraform creating a non-A1 shape or an OCI Load Balancer; installing the OCI cloud-controller-manager (turns `LoadBalancer` Services into paid LBs). |
 | LLM (primary) | Gemini API via Google AI Studio | Free tier, **Flash-Lite by default** (about 15 RPM / 500 requests a day; Flash about 5 RPM / 20 a day; Pro not on the free tier: verify on the AI Studio rate limit page). See [Free-tier budget](#free-tier-budget). The key's GCP project has **no billing account linked**; linking one moves the key to paid tier. Free-tier prompts may be used for training, so no user PII in prompts. |
@@ -484,12 +489,14 @@ The whole project runs at ₹0 if every account stays on a free-only plan.
 | Kafka (KRaft, 1 broker) | 1 | 1.5 GB | 300m | `KAFKA_HEAP_OPTS=-Xms512m -Xmx768m`; RF=1, `min.insync.replicas=1` |
 | PostgreSQL 16 | 1 | 1 GB | 250m | `shared_buffers=256MB`, `work_mem=8MB`, `max_connections=50` |
 | Redis 7 | 1 | 384 MB | 50m | `maxmemory 256mb`, `volatile-lru` (only TTL'd keys can be evicted) |
-| API (Spring Boot, Java 21) | 1 | 1 GB | 300m | `-XX:MaxRAMPercentage=65`, virtual threads, startupProbe 60s |
+| API (Spring Boot, Java 21) | **2** | 1 GB each | 300m each | `-XX:MaxRAMPercentage=65`, virtual threads, startupProbe 60s, Hikari pool 10 per replica. Two replicas so SSE fan-out across replicas is real (M5). |
 | Worker (Go) | 2 | 256 MB each | 100m each | `GOMEMLIMIT=200MiB` |
+| Web (nginx, static) | 1 | 64 MB | 20m | Was on Vercel in the first plan |
 | Prometheus | 1 | 768 MB | 150m | 7-day retention, 30s scrape |
 | Grafana | 1 | 256 MB | 50m | |
-| OTel Collector + Tempo | 1+1 | 256 MB + 512 MB | 100m | Tempo on local disk, 3-day retention |
-| **Total** | | **≈ 7.9 GB** | **≈ 1.75 cores** | ≈ 4 GB left for page cache and spikes |
+| ~~OTel Collector + Tempo~~ | 0 | ~~256 MB + 512 MB~~ | – | Not deployed (M5 part A): neither service emits traces yet |
+| Init containers (`wait-for-topics`), `kafka-init` Job | – | 256 MB / 384 MB | – | Only while starting; not counted in the steady state |
+| **Total** | | **≈ 7.9 GB** | **≈ 1.9 cores** | ≈ 4 GB left for page cache and spikes |
 
 Every pod sets a memory request equal to its limit and no CPU limit (to avoid CFS throttling). All PersistentVolumes go on the block volume through `local-path`. All images are multi-arch with arm64.
 
@@ -553,6 +560,27 @@ Cut from the top:
 Reviewed on 2026-11-29 against the original "Brief for Claude Code". The full review, kept unchanged as a record, is in `PLAN-REVIEW.md`. The decisions taken are folded in above.
 
 ## Changelog
+
+**2026-12-01: Milestone 5 part A (images, k8s, observability, Redis fan-out, Terraform); what the plan got wrong**
+
+| Change | Why |
+|---|---|
+| **The frontend is served from the cluster, not Vercel** | Zero-Cost Hosting still put the UI on Vercel with "API CORS allows only the Vercel domain", which M6 part A and CLAUDE.md rule 8 (no CORS, `/api` same-origin) had already ruled out. The web app is an nginx pod behind the same ingress; it was missing from the Resource Budget (64 MB). |
+| **The budget had one API replica; M5 needs several** | The Resource Budget lists the API at 1 replica, yet the same milestone's Redis fan-out exists only for multiple replicas. k8s runs 2 × 1 GB, paid for by not deploying Tempo and the OTel Collector (768 MB); the total stays ≈ 7.9 GB. |
+| **"Prometheus with the existing metrics": the API exported none** | The API had Micrometer meters but no Prometheus registry, and actuator exposed only `health`. Adding `/actuator/prometheus` on the shared port would have published it through the same-origin ingress at `/api/actuator/prometheus`. Actuator now runs on a management port in k8s (8081) that the ingress never reaches; on the public port the endpoint is denied. |
+| **There is no OTel instrumentation to collect** | The budget has an OTel Collector and the cut list says "keep OTel instrumentation", but neither service has an OTel SDK: `traceparent` is passed through Kafka headers and DLQ replay, never created. Tempo was out of scope here anyway; the Collector would receive nothing, so it was left out too. |
+| **Redis pub/sub fan-out loses messages; the plan's design would leave streams stuck** | "Every replica subscribes and forwards" assumes delivery. Pub/sub is fire-and-forget, and Redis is optional by design (M4), so an event published while Redis or a replica's subscription is down is gone. A stream on another replica then never sees the job finish and sits there until its 30-minute timeout. Streams now re-read their job when the subscription comes back and every 60 s while idle, sending a snapshot only if something changed. Also found: Spring's listener container runs each message on its own thread by default, which can reorder a job's lesson counters; delivery is now in order per replica, and a stream never lowers the counters it sent (two replicas' events can still interleave). |
+| **The first Redis subscription made Redis a startup dependency** | Found by the reviewer subagent, then reproduced by a test: with Redis unreachable at boot, the listener container's `start()` threw and the API context failed (`Failed to start bean 'redisJobEventRelay'`). In k8s, where nothing waits for Redis, a Redis restart during an API rollout would have crash-looped the API. The subscription now starts on its own scheduled thread and retries every 5 s; `RedisDownAtStartIT` boots the API against a dead Redis port, and `RedisFanoutIT` starts a replica while Redis is paused and checks that it subscribes once Redis is back. |
+| **Probes and scraping needed more care than "as already defined"** | Kafka's readiness probe started a JVM (`kafka-broker-api-versions.sh`) every period; on 2 busy OCPUs a slow start would drop the only broker from its Service. It is a TCP check now. The metrics Services publish unready pods, or an unready replica would vanish from Prometheus instead of showing up as down. `wait-for-topics` gives up after 15 minutes so a failed `kafka-init` shows as a failing init container. |
+| **"The Job is applied before the apps on every deploy" does not rerun it** | A finished Job is left alone by `kubectl apply`, and one whose template changed (a new `topics.txt` changes its ConfigMap's hash) is rejected as immutable. `deploy.sh` deletes it before applying. Nothing in the plan made the apps wait for it either (compose has `service_completed_successfully`); the API and worker now wait for every declared topic in an init container. |
+| **Kustomize cannot read `deploy/kafka/topics.txt` from `deploy/k8s/base`** | Kustomize loads files only under a kustomization's own directory. `deploy/kafka` and `deploy/observability` are kustomizations themselves, included by the base, so `topics.txt` stays the single declaration with no copy. |
+| **Kubernetes service links would break Kafka and the API** | Each pod gets `<SERVICE>_PORT=tcp://…` variables for every Service in its namespace. The `apache/kafka` image turns every `KAFKA_*` variable into broker config, so a Service named `kafka` injects `KAFKA_PORT`; the API reads `REDIS_PORT` as the Redis port. Verified on k3d: a pod in the namespace gets `KAFKA_PORT=tcp://10.43…:9092` and `REDIS_PORT=tcp://10.43…:6379`. Every pod sets `enableServiceLinks: false`. |
+| **Stripping `/api` needs a Traefik CRD** | A standard Ingress cannot rewrite paths. The `/api` route uses a Traefik `Middleware` (k3s ships Traefik), and since Traefik applies middlewares per Ingress object, `/api` and `/` are two Ingresses. |
+| **"Native arm64 images" became multi-arch, and "public GHCR" is a manual step** | The task asked for amd64 + arm64 (CI runners and laptops are amd64 too). Each arch builds on its own native runner and the digests are merged into one manifest. GHCR creates a new package as private, and `GITHUB_TOKEN` cannot change that: each package must be made public once by hand before the VM can pull without credentials (part B). |
+| **The web image needs Auth0 at build time** | Vite bakes `VITE_AUTH0_*` into the bundle, so one image cannot be configured per environment; CI passes them from repository variables. The local k3d overlay uses the e2e token issuer, and the web app's dev sign-in exists only on the Vite dev server, so the UI cannot sign in on k3d (the e2e drives the API instead). |
+| **The A1 guardrail had to forbid variables, not just other values** | "A CI check rejects any other shape" is only true if the shape is a literal: a `var.shape` could be overridden from a tfvars file the check never sees. `check-guardrails.sh` fails on any non-literal or non-A1 `shape`, on any load balancer resource, and if the OCPU/memory ceilings are removed; its own test proves each case. |
+| **Ubuntu on OCI blocks k3s pod traffic** | OCI's Ubuntu images ship an iptables `REJECT` rule on `FORWARD`, which breaks pod-to-pod traffic; cloud-init removes it. Known from OCI and k3s reports, **not verified**: nothing has been applied. |
+| **The budget alert can only fire on spend above zero** | A budget of ₹1 with an alert at ₹1 is the closest OCI allows; there is no "any spend" rule. |
 
 **2026-12-01: Milestone 6 part B (YouTube, PDF, k6, README); what the plan got wrong**
 

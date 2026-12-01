@@ -1,0 +1,116 @@
+# Spring Boot API. Two replicas: SSE streams on one replica get events committed on the other over
+# Redis pub/sub (PUBLISH job:{id}). Memory request = limit; no CPU limit.
+#
+# Port 8080 serves the API (the ingress routes /api here). Port 8081 is the management server
+# (MANAGEMENT_SERVER_PORT): probes and /actuator/prometheus, which no Service exposed by the ingress
+# reaches, so metrics never go public.
+#
+# Configuration: ConfigMap `api-config` (AUTH0_ISSUER_URI, AUDIENCE) and Secrets `postgres`
+# (username, password) and `api-secrets` (YOUTUBE_API_KEY, may be empty), all from the overlay.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  labels: {app.kubernetes.io/name: api}
+spec:
+  selector: {app.kubernetes.io/name: api}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+    - {name: management, port: 8081, targetPort: management}
+---
+# Headless: one DNS record per ready pod, for Prometheus to scrape every replica.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-metrics
+  labels: {app.kubernetes.io/name: api}
+spec:
+  clusterIP: None
+  # Unready replicas too: one that is up but unready (DB down, group not joined) must still be
+  # scraped, not vanish from Prometheus.
+  publishNotReadyAddresses: true
+  selector: {app.kubernetes.io/name: api}
+  ports:
+    - {name: management, port: 8081, targetPort: management}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels: {app.kubernetes.io/name: api}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app.kubernetes.io/name: api}
+  strategy:
+    rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: api}
+    spec:
+      # Service links would set REDIS_PORT=tcp://..., which application.yml reads as the Redis port.
+      enableServiceLinks: false
+      # Above Spring's 30s lifecycle timeout plus the preStop pause. Open SSE streams are closed
+      # first (server.shutdown event), so they never hold shutdown up.
+      terminationGracePeriodSeconds: 45
+      initContainers:
+        # Start only once kafka-init has created the topics (compose: service_completed_successfully).
+        - name: wait-for-topics
+          image: apache/kafka:4.3.2
+          command: ["/bin/bash", "/kafka-setup/wait-for-topics.sh", "/kafka-setup/topics.txt"]
+          env:
+            - {name: BOOTSTRAP_SERVER, value: "kafka:9092"}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xmx128m"}
+          resources:
+            requests: {memory: 256Mi, cpu: 50m}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: kafka-setup, mountPath: /kafka-setup}
+      containers:
+        - name: api
+          image: ghcr.io/sourav108/text-to-learn-api
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: management, containerPort: 8081}
+          env:
+            - {name: MANAGEMENT_SERVER_PORT, value: "8081"}
+            - {name: SPRING_DATASOURCE_URL, value: "jdbc:postgresql://postgres:5432/texttolearn"}
+            - name: SPRING_DATASOURCE_USERNAME
+              valueFrom: {secretKeyRef: {name: postgres, key: username}}
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom: {secretKeyRef: {name: postgres, key: password}}
+            # Two replicas share Postgres' 50 connections with the rest of the stack.
+            - {name: SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE, value: "10"}
+            - {name: KAFKA_BOOTSTRAP_SERVERS, value: "kafka:9092"}
+            - {name: REDIS_HOST, value: redis}
+            - name: AUTH0_ISSUER_URI
+              valueFrom: {configMapKeyRef: {name: api-config, key: AUTH0_ISSUER_URI}}
+            - name: AUTH0_AUDIENCE
+              valueFrom: {configMapKeyRef: {name: api-config, key: AUTH0_AUDIENCE}}
+            - name: YOUTUBE_API_KEY
+              valueFrom: {secretKeyRef: {name: api-secrets, key: YOUTUBE_API_KEY, optional: true}}
+          # Slow JVM starts on 2 OCPU get 60s (12 x 5s) before liveness applies (PLAN.md, Health probes).
+          startupProbe:
+            httpGet: {path: /actuator/health/liveness, port: management}
+            periodSeconds: 5
+            failureThreshold: 12
+          # Process only: a database outage must not restart every replica.
+          livenessProbe:
+            httpGet: {path: /actuator/health/liveness, port: management}
+            periodSeconds: 10
+            failureThreshold: 3
+          # readinessState + db; not Redis (it fails open, so it is optional).
+          readinessProbe:
+            httpGet: {path: /actuator/health/readiness, port: management}
+            periodSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            # Let endpoints and the ingress drop this pod before it stops accepting requests.
+            preStop:
+              sleep: {seconds: 5}
+          resources:
+            requests: {memory: 1Gi, cpu: 300m}
+            limits: {memory: 1Gi}
+      volumes:
+        - name: kafka-setup
+          configMap: {name: kafka-topics}
