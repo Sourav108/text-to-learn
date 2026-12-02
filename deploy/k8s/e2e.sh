@@ -80,10 +80,16 @@ done
 (( received > 0 )) || fail "no API replica received a job event from the other one"
 
 step "Prometheus: every API and worker replica is scraped"
-# Scrapes run every 30s; give a fresh deploy a minute.
-for _ in $(seq 1 12); do
+# Every course above has finished, so the workers' counters exist from now on. A scrape from before
+# now may predate them (ttl_worker_served_total appears on a worker's first lesson), so wait until
+# every target has been scraped after this point, then query once. Scrapes run every 30s.
+since=$(date -u +%s)
+for _ in $(seq 1 18); do
   targets=$(kubectl get --raw "/api/v1/namespaces/$NS/services/prometheus:http/proxy/api/v1/targets?state=active")
-  up=$(jq '[.data.activeTargets[] | select(.health == "up") | .labels.job] | group_by(.) | map({(.[0]): length}) | add' <<<"$targets")
+  up=$(jq --argjson since "$since" '[.data.activeTargets[]
+      | select(.health == "up")
+      | select(.lastScrape | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601 > $since)
+      | .labels.job] | group_by(.) | map({(.[0]): length}) | add // {}' <<<"$targets")
   if jq -e '.api >= 2 and .worker >= 2 and .prometheus == 1' <<<"$up" >/dev/null 2>&1; then break; fi
   sleep 5
 done
