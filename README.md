@@ -340,12 +340,4 @@ docker run --rm -v "$PWD":/src -w /src/worker golangci/golangci-lint:v2.15.0 gol
 
 ## How this was built
 
-With Claude Code. `PLAN.md` is the design and the brief Claude Code works from; `PLAN-REVIEW.md` is a review of that plan whose changes were folded in before building. Work went one milestone part per branch and PR, and a PR merges only when every CI job is green, compose and chaos included.
-
-Milestones 0–4 and 6 part A were built without subagents. From here on the project rules live in [`CLAUDE.md`](CLAUDE.md), and three subagents in `.claude/agents/` split the work:
-
-- **implementer:** builds one `PLAN.md` milestone item at a time, contracts first, with tests.
-- **reviewer:** read-only; checks a diff against `PLAN.md`, `contracts/` and the reliability rules and reports findings.
-- **test-runner:** runs the api, worker, contracts and web checks and reports; it fixes nothing.
-
-Milestone 6 part B was the first built with it: the work was done in the main session, and the **reviewer** subagent reviewed the diff before the PR was opened. The reviewer is read-only by its instructions and its tool list (no edit tools), not by a sandbox, since it needs Bash to read diffs. CI, not the agents, decides whether a PR can merge.
+`PLAN.md` is the design; `PLAN-REVIEW.md` is a review of that plan whose changes were folded in before building. Work went one milestone part per branch and PR, and a PR merges only when every CI job is green, compose and chaos included.
