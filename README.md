@@ -65,6 +65,7 @@ Every number below comes from the **fake LLM provider**. Free-tier Gemini and Gr
 | `web/` | React + Vite + TypeScript client: sign-in, prompt form, course list, live progress over SSE, lesson viewer, engineering panel. See [`web/README.md`](web/README.md). |
 | `chaos/` | Kill-worker and provider-outage tests against the compose stack (CI job `chaos`). See [`chaos/README.md`](chaos/README.md). |
 | `loadtest/` | k6 load test (`loadtest/k6/courses.js`) and its runner `loadtest/run.sh`; manual workflow `loadtest.yml`. See [Load test](#load-test-k6). |
+| `PLAN.md`, `PLAN-REVIEW.md` | The design, milestones and changelog, and the review of the first plan whose changes were folded in. |
 | `docs/` | [`adr/`](docs/adr/README.md): architecture decision records (outbox, lesson-id keying, provider failover, shared courses). [`demo-script.md`](docs/demo-script.md): how to record a course generating end to end. |
 | `.github/workflows/` | `ci.yml`: every PR (lint, tests, contracts, web, compose e2e, chaos, terraform, k8s). `deploy.yml`: multi-arch images, pushed to GHCR on merges to `main`. `loadtest.yml`: manual k6 run. |
 

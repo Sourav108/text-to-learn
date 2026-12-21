@@ -1,6 +1,6 @@
 # PLAN.md Review: Concrete Changes
 
-Review of `PLAN.md` against its "Brief for Claude Code". Each item names the PLAN.md section it changes and gives the new text or decision. Nothing here is code. The DDL and JSON below are contracts to agree on before building.
+Review of `PLAN.md` against its build brief. Each item names the PLAN.md section it changes and gives the new text or decision. Nothing here is code. The DDL and JSON below are contracts to agree on before building.
 
 ---
 
