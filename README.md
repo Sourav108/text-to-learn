@@ -1,8 +1,21 @@
 # Text-to-Learn
 
-A backend-first AI course generator: Spring Boot API, Go workers, Kafka, Postgres and Redis. The design, decisions and milestones are in [`PLAN.md`](PLAN.md).
+Type a topic and get a full course: an outline, lessons you can read in the browser or download as PDF, and a few videos for each module. You watch the course being written live, lesson by lesson.
 
-**Status: Milestones 0–4 and 6 done; Milestone 5 (deploy) not started.** Generation is asynchronous end to end; there is no synchronous path.
+Under the hood it is an asynchronous generation pipeline: a Spring Boot API, Go workers, Kafka with a transactional outbox, Postgres and Redis. The design, decisions and milestones are in [`PLAN.md`](PLAN.md).
+
+## What it does
+
+- **Courses from a topic.** `POST /courses` returns `202` at once; Go workers write the outline and then every lesson in parallel.
+- **Live progress.** The web client follows each course over server-sent events, one event per finished lesson.
+- **Lessons, PDFs and videos.** Lessons render in the browser, download as PDF, and each module shows YouTube videos found for it.
+- **One course per topic.** Wording variants of the same topic (case, spacing, punctuation) join the existing course instead of generating a new one.
+- **Failure handling built in.** Retries with backoff, output repair, dead-lettering with replay, and failover from Gemini to Groq behind circuit breakers.
+
+## How it works
+
+Generation is asynchronous end to end; there is no synchronous path.
+
 - The API stores courses in Postgres, validates Auth0 JWTs, and serves `POST /courses`, `GET /courses`, `GET /courses/{id}` (with module videos), `GET /lessons/{id}`, `GET /lessons/{id}/pdf`, `GET /jobs/{id}`, `GET /jobs/{id}/events` (SSE) and `GET /jobs/{id}/calls` (the job's LLM calls).
 - A minimal web client (`web/`) follows generation live, renders lessons, downloads them as PDF and shows each module's videos.
 - Kafka topics are declared once in [`deploy/kafka/topics.txt`](deploy/kafka/topics.txt) and created by `create-topics.sh` (the compose `kafka-init` service). Applications never create topics.
@@ -49,6 +62,10 @@ Every number below comes from the **fake LLM provider**. Free-tier Gemini and Gr
 | **p95 API latency under load** (single laptop, not a server figure) | `POST /courses` **10.7 ms**, `GET /courses/{id}` **6.3 ms**, `GET /courses` **5.4 ms** (median 5.0 / 2.3 / 2.0 ms); 6,135 requests at 36.7/s, 0% errors. **Measured on one laptop running both k6 and the full stack** (Docker Desktop, Apple Silicon): load generator and system under test share the CPU, there is no network hop, and nothing else is representative of a deployed server. Treat it as a regression baseline, not capacity. | `loadtest/run.sh` (k6 1.8.3), 30 VUs for 2 min, 200 users. Fake provider: 1 s per call, 5% failures, 5% invalid JSON. Generation ran throughout and afterwards: all 50 courses COMPLETED (965 lessons, 0 failed), the last 416 s after the first request, median 176 s per course (a 12-partition backlog; one worker at 12 calls at a time). See [Load test](#load-test-k6). |
 | **Course dedupe** | **Six wording variants per topic always collapsed to one course:** 50 topics × 6 variants (case, spacing, punctuation, quotes) produced exactly 50 courses, and no variant started a second generation. | Same run: Zipf (s = 1) over the 50 topics. The hit rate from that run is not quoted as a result: with a fixed topic list it is about 1 − topics/requests, a property of the test list rather than the system. Real traffic with a long tail of topics will join far less often. `GET /admin/cost-report` reports the live rate. |
 | **Estimated LLM cost per course** | **≈ $0.06** on Gemini 3.1 Flash-Lite, **≈ $0.025** on Groq `gpt-oss-120b` (paid list prices); **$0 billed** on the free tiers used here. With dedupe hit rate *h*, cost per request is (1 − *h*) × that. | An **estimate from planning figures**, not measured: no real-provider calls have been logged yet. Typical course = 1 outline + 15 lessons = 16 calls, ≈ 31.5k input + 30.5k output tokens (PLAN.md, Free-tier budget), +10% for retries and repairs, priced with `ttl.cost.prices`. Replace with `GET /admin/cost-report` once real calls are logged. |
+
+## Status
+
+Milestones 0 to 4 and 6 are done: the pipeline, reliability, cost controls, the web client and the measured results below. Milestone 5, the cloud deploy, is not done: the container images build in CI and the Terraform and Kubernetes files are written, but nothing has been deployed, so there is no live site yet.
 
 ## Repository layout
 
